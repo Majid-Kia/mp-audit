@@ -115,7 +115,7 @@ public sealed class BacklogTests : IAsyncLifetime
         var host = await _service.StartAsync(kafka: Service.DeadBroker);
         await UntilAsync(() => Backlog(host).Records > 450);
         const string Last = "(SELECT \"EventId\" FROM audit.entries ORDER BY \"Id\" DESC LIMIT 1)";
-        await _service.SqlAsync($"INSERT INTO mpaudit.repeated_records VALUES ({Last}); UPDATE audit.entries SET \"OccurredAtUtc\" = now() - interval '30 days' WHERE \"EventId\" = {Last}");
+        await _service.SqlAsync($"ALTER TABLE audit.entries DISABLE TRIGGER {AuditProtection.Trigger}; INSERT INTO mpaudit.repeated_records VALUES ({Last}); UPDATE audit.entries SET \"OccurredAtUtc\" = now() - interval '30 days' WHERE \"EventId\" = {Last}");
         await Task.Delay(1000);
         Assert.InRange(Backlog(host).Age, TimeSpan.Zero, TimeSpan.FromMinutes(1));
         await _service.SqlAsync("DELETE FROM mpaudit.repeated_records");
@@ -159,7 +159,7 @@ public sealed class BacklogTests : IAsyncLifetime
         var host = await _service.StartAsync(relay: false);
         await Service.PlaceAsync(host, new PlaceOrder("first"));
         await host.StopAsync();
-        await _service.SqlAsync("DELETE FROM audit.entries WHERE \"Id\" > (SELECT min(\"Id\") FROM audit.entries)");
+        await _service.SqlAsync($"ALTER TABLE audit.entries DISABLE TRIGGER {AuditProtection.Trigger}; DELETE FROM audit.entries WHERE \"Id\" > (SELECT min(\"Id\") FROM audit.entries); ALTER TABLE audit.entries ENABLE TRIGGER {AuditProtection.Trigger}");
         await _service.SqlAsync(Insert(records));
     }
 

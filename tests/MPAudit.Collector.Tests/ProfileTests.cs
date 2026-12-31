@@ -44,7 +44,7 @@ public sealed class ProfileTests
         Assert.Equal(("shop", null, "tenant_id", "financial"), (options.Product, options.SingleTenantId, profile.TenantClaim, profile.LongestClass));
         Assert.Equal(["financial", "standard"], options.RetentionClasses.Order());
         Assert.Equal((false, "P1Y", "P5Y", AuditHoldRule.CopyWithProof, TimeSpan.FromDays(30)), (options.Removal.Enabled, options.Removal.Periods["standard"], options.Removal.Periods["financial"], options.Removal.HoldRule, options.Removal.ReleaseGrace));
-        Assert.Equal(["ordering:Order,OrderLine:False", "audit-backend::True"], options.Producers.Select(p => $"{p.Name}:{string.Join(",", p.EntityTypes)}:{p.MayUsePlatformScope}"));
+        Assert.Equal(["ordering:Order,OrderLine,OrderView:False", "audit-backend::True"], options.Producers.Select(p => $"{p.Name}:{string.Join(",", p.EntityTypes)}:{p.MayUsePlatformScope}"));
     }
 
     [Fact]
@@ -69,7 +69,11 @@ public sealed class ProfileTests
         Assert.Equal(["integrity.batch.maxAge leaves no time between two batches.", "integrity.verifyEvery leaves no time between two verifications."],
             Problems(Small + "\nintegrity: { batch: { maxAge: PT0S }, verifyEvery: P0D }"));
         Assert.EndsWith("must be a whole number, 1 to 100000.", Assert.Single(Problems(Small + "\nintegrity: { batch: { maxEvents: 100001 } }")));
-        Assert.Contains("integrity.signingKey is part of the design", Assert.Single(Problems(Small + "\nintegrity: { signingKey: x }")));
+        Assert.Contains("integrity.signingKey is not known", Assert.Single(Problems(Small + "\nintegrity: { signingKey: x }")));
+        Assert.Equal((1, 2, 3), (Level(""), Level("\nintegrity: {}"), Level("\nadoption: { level: 3 }")));
+        Assert.Equal(["integrity needs adoption.level 2 or 3: level 1 does not seal.", "targets.sealingDelay needs adoption.level 2 or 3: level 1 does not seal.", "targets.archiveDelay needs adoption.level 3: only that has an archive."],
+            Problems(Small + "\nadoption: { level: 1 }\nintegrity: {}\ntargets: { sealingDelay: PT5M, archiveDelay: PT5M }"));
+        static int Level(string more) => AuditProfile.Parse(Small + more).Content.Level;
     }
 
     [Fact]
@@ -101,6 +105,7 @@ public sealed class ProfileTests
         var (busy, capture) = Read("ordering");
         Assert.Equal(("shop", "ordering", TimeSpan.FromDays(7), 5_000_000_000), (busy.Product, busy.Producer, busy.KeepConfirmed!.Value, busy.MaxBacklogBytes));
         Assert.Equal(("standard", null), (capture.DefaultRetentionClass, capture.DefaultTenantId));
+        Assert.Equal(("OrderView", "Order"), (string.Join(",", capture.FailOpenAllowed), string.Join(",", capture.AlwaysClosed)));
         Assert.Equal(TimeSpan.FromDays(30), Read("audit-backend").Publishing.KeepConfirmed);
         // What the file leaves out keeps the default of the package.
         profile = AuditProfile.Parse(Small);
@@ -117,7 +122,28 @@ public sealed class ProfileTests
         }
     }
 
+    [Fact]
+    public void Which_changes_may_go_unrecorded_is_decided_in_one_place()
+    {
+        var file = Changed("[Order]", "[Order, Price]\n  - { name: billing, entityTypes: [Invoice] }") + "\nfailurePolicy: { failOpenAllowed: [{ entity: Price, approvedBy: SEC-12 }], alwaysClosed: [Invoice], gapAlertPerHour: 3 }\nmasking: { words: [salary] }";
+        var profile = AuditProfile.Parse(file);
+        // Each service hears only what is about its own entities, because MP Core refuses the names it does not know.
+        var (ordering, billing) = (Read("ordering"), Read("billing"));
+        Assert.Equal(("Price", "", "", "Invoice"), (string.Join(",", ordering.FailOpenAllowed), string.Join(",", ordering.AlwaysClosed), string.Join(",", billing.FailOpenAllowed), string.Join(",", billing.AlwaysClosed)));
+        Assert.Contains("\"MaskedWords\"", profile.SettingsFor("billing"));
+        Assert.Equal(3, new AuditCollectorOptions().UseProfile(profile).GapAlertPerHour);
+
+        AuditCaptureOptions Read(string producer)
+        {
+            var capture = new AuditCaptureOptions();
+            new ConfigurationBuilder().AddJsonStream(new MemoryStream(Encoding.UTF8.GetBytes(profile.SettingsFor(producer)))).Build().GetSection("MPAudit:Capture").Bind(capture);
+            return capture;
+        }
+    }
+
     [Theory]
+    [InlineData("[Order]", "[Order]\nfailurePolicy: { failOpenAllowed: [{ entity: Order }] }", "line 13: failurePolicy.failOpenAllowed[1].approvedBy is missing.")]
+    [InlineData("[Order]", "[Order]\nfailurePolicy: { failOpenAllowed: [{ entity: Order, approvedBy: x }, { entity: Order, approvedBy: y }], alwaysClosed: [Order, Ordr] }", "failurePolicy.failOpenAllowed names 'Order' twice.|failurePolicy names 'Order' as failOpenAllowed and as alwaysClosed.|failurePolicy names 'Ordr', which is no entity type of a producer.")]
     [InlineData("schema: mpaudit.profile/v1", "schema: mpaudit.profile/v2", "line 1: schema is 'mpaudit.profile/v2'. Allowed: mpaudit.profile/v1.")]
     [InlineData("schema: mpaudit.profile/v1\n", "", "schema is missing.")]
     [InlineData("key: shop", "key: Shop", "line 2: product.key does not have the right form: 'Shop'.")]
@@ -152,8 +178,8 @@ public sealed class ProfileTests
     [InlineData("[Order]", "[Order]\n    historyByRole: false\nhistoryPermission: { mode: owner-callback }", "line 13: producers[1].historyByRole is 'false'. Allowed: true.")]
     [InlineData("[Order]", "[Order]\n    historyByRole: true\nhistoryPermission: { mode: owner-callback, timeout: PT0S }", "historyPermission.timeout leaves no time to answer.")]
     [InlineData("[Order]", "[Order]\nlegalHold: { roles: { request: a, approve: b }, maxEntityIds: 0, requireReviewDate: yes }", "line 13: legalHold.maxEntityIds must be a whole number, 1 or more.|line 13: legalHold.requireReviewDate must be true or false.")]
-    [InlineData("[Order]", "[Order]\nadoption: { level: 3 }", "line 13: adoption is part of the design and not built yet. Leave it out: it would do nothing.")]
-    [InlineData("[Order]", "[Order]\npassword: x", "line 13: password is not known. Known here: schema, product, tenancy, access, historyPermission, retention, legalHold, localRecords, identityEvents, integrity, producers.")]
+    [InlineData("[Order]", "[Order]\ncapacity: { events: 3 }", "line 13: capacity is part of the design and not built yet. Leave it out: it would do nothing.")]
+    [InlineData("[Order]", "[Order]\npassword: x", "line 13: password is not known. Known here: schema, product, adoption, tenancy, access, historyPermission, retention, legalHold, localRecords, identityEvents, integrity, masking, failurePolicy, targets, producers.")]
     [InlineData("[Order]", "[Order]\n---\nschema: x", "The file holds more than one document.")]
     public void What_cannot_be_meant_is_refused_with_its_place(string old, string by, string expected)
     {

@@ -75,8 +75,35 @@ public sealed class AuditProfile
         if ((service.LocalRecords?.MaxBacklogBytes ?? Content.LocalRecords?.MaxBacklogBytes) is { } most) publishing["MaxBacklogBytes"] = most;
         var capture = new JsonObject { ["DefaultRetentionClass"] = Content.Retention.Default };
         if (Content.Tenancy.DefaultTenant is { } tenant) capture["DefaultTenantId"] = tenant;
-        return new JsonObject { ["MPAudit"] = new JsonObject { ["Publishing"] = publishing, ["Capture"] = capture } }.ToJsonString(Indented);
+        if (FailOpen(service) is { Length: > 0 } open) capture["FailOpenAllowed"] = new JsonArray([.. open]);
+        if (AlwaysClosed(service) is { Length: > 0 } closed) capture["AlwaysClosed"] = new JsonArray([.. closed]);
+        var settings = new JsonObject { ["Publishing"] = publishing, ["Capture"] = capture };
+        if (Content.Masking is { } masking) settings["MaskedWords"] = new JsonArray([.. masking.Words]);
+        return new JsonObject { ["MPAudit"] = settings }.ToJsonString(Indented);
     }
+
+    /// <summary>How long each retention class is kept, for <see cref="AuditDatabase.MigrateArchiveAsync"/>.</summary>
+    public IReadOnlyDictionary<string, string> RetentionPeriods => Content.Retention.Classes;
+
+    /// <summary>The dimensions that need an index, for <see cref="AuditDatabase.MigrateAsync"/>.</summary>
+    public IReadOnlyList<string> FrequentDimensions => [.. Content.Access.Dimensions.Where(dimension => dimension.Frequent).Select(dimension => dimension.Name)];
+
+    /// <summary>What a service must run with, by the names of <see cref="AuditSettings"/>. What the file leaves out is not in it.</summary>
+    internal IReadOnlyDictionary<string, string> ExpectedOf(ProfileProducer service)
+    {
+        Dictionary<string, string> expected = new()
+        {
+            // Also when there is none: a default tenant in a product with many would hide a record that has lost its own.
+            [AuditSettings.DefaultTenant] = Content.Tenancy.DefaultTenant ?? "", [AuditSettings.DefaultRetentionClass] = Content.Retention.Default,
+            [AuditSettings.FailOpenAllowed] = AuditSettings.Text(FailOpen(service)), [AuditSettings.AlwaysClosed] = AuditSettings.Text(AlwaysClosed(service)),
+        };
+        if ((service.LocalRecords?.KeepConfirmed ?? Content.LocalRecords?.KeepConfirmed) is { } keep) expected[AuditSettings.KeepConfirmed] = AuditSettings.Text(XmlConvert.ToTimeSpan(keep));
+        if ((service.LocalRecords?.MaxBacklogBytes ?? Content.LocalRecords?.MaxBacklogBytes) is { } most) expected[AuditSettings.MaxBacklogBytes] = AuditSettings.Text(most);
+        return expected;
+    }
+
+    private string[] FailOpen(ProfileProducer service) => [.. Content.FailurePolicy.FailOpenAllowed.Select(allowed => allowed.Entity).Intersect(service.EntityTypes)];
+    private string[] AlwaysClosed(ProfileProducer service) => [.. Content.FailurePolicy.AlwaysClosed.Intersect(service.EntityTypes)];
 
     /// <summary>What the schema cannot say: parts that must fit together.</summary>
     private static IEnumerable<string> ProblemsOf(ProfileContent profile)
@@ -108,6 +135,21 @@ public sealed class AuditProfile
             if (identity.RetentionClass is { } identityClass && !retention.Classes.ContainsKey(identityClass)) yield return $"identityEvents.retentionClass is '{identityClass}', which is not one of retention.classes.";
             if (tenancy.Mode == "multi") yield return "identityEvents belong to no tenant, so nobody could read them: they need tenancy.mode multi-with-platform, or single.";
             if (profile.Producers.Any(producer => producer.Name == AuditIdentityEventOptions.Producer)) yield return $"producers '{AuditIdentityEventOptions.Producer}': with identityEvents this is the name of the events of the identity provider.";
+        }
+
+        var (level, policy) = (profile.Level, profile.FailurePolicy);
+        if (level == 1 && profile.Integrity is not null) yield return "integrity needs adoption.level 2 or 3: level 1 does not seal.";
+        if (level == 1 && profile.Targets?.SealingDelay is not null) yield return "targets.sealingDelay needs adoption.level 2 or 3: level 1 does not seal.";
+        if (level < 3 && profile.Targets?.ArchiveDelay is not null) yield return "targets.archiveDelay needs adoption.level 3: only that has an archive.";
+        if (profile.Targets?.SealingDelay is { } sealing && IsZero(sealing)) yield return "targets.sealingDelay leaves no time to seal.";
+        else if (profile.Targets?.SealingDelay is { } wait && profile.Integrity?.Batch?.MaxAge is { } pace && !IsZero(pace) && XmlConvert.ToTimeSpan(wait) <= XmlConvert.ToTimeSpan(pace)) yield return "targets.sealingDelay is not longer than integrity.batch.maxAge, so every batch would be late.";
+        if (profile.Targets?.ArchiveDelay is { } archive && IsZero(archive)) yield return "targets.archiveDelay leaves no time to copy.";
+
+        foreach (var twice in Repeated(policy.FailOpenAllowed.Select(allowed => allowed.Entity))) yield return $"failurePolicy.failOpenAllowed names '{twice}' twice.";
+        foreach (var both in policy.AlwaysClosed.Where(entity => policy.FailOpenAllowed.Any(allowed => allowed.Entity == entity))) yield return $"failurePolicy names '{both}' as failOpenAllowed and as alwaysClosed.";
+        foreach (var unknown in policy.FailOpenAllowed.Select(allowed => allowed.Entity).Concat(policy.AlwaysClosed).Distinct().Where(entity => !profile.Producers.Any(producer => producer.EntityTypes.Contains(entity))))
+        {
+            yield return $"failurePolicy names '{unknown}', which is no entity type of a producer.";
         }
 
         if (profile.Integrity?.Batch?.MaxAge is { } age && IsZero(age)) yield return "integrity.batch.maxAge leaves no time between two batches.";
@@ -154,8 +196,10 @@ public sealed class AuditProfileException : Exception
 }
 
 // The content as the schema describes it. What a file leaves out has its default here.
-internal sealed record ProfileContent(ProfileProduct Product, ProfileTenancy Tenancy, ProfileAccess Access, ProfileRetention Retention, ProfileProducer[] Producers, ProfileLegalHold? LegalHold, ProfileLocalRecords? LocalRecords, ProfileIdentityEvents? IdentityEvents, ProfileIntegrity? Integrity)
+internal sealed record ProfileContent(ProfileProduct Product, ProfileTenancy Tenancy, ProfileAccess Access, ProfileRetention Retention, ProfileProducer[] Producers, ProfileLegalHold? LegalHold, ProfileLocalRecords? LocalRecords, ProfileIdentityEvents? IdentityEvents, ProfileIntegrity? Integrity, ProfileAdoption? Adoption, ProfileMasking? Masking, ProfileTargets? Targets)
 {
+    public ProfileFailurePolicy FailurePolicy { get; init; } = new();
+    public int Level => Adoption?.Level ?? (Integrity is null ? 1 : 2);
     public ProfileHistoryPermission HistoryPermission { get; init; } = new();
 }
 
@@ -168,7 +212,18 @@ internal sealed record ProfileAccess(Dictionary<string, string[]> Roles)
     public ProfileDimension[] Dimensions { get; init; } = [];
 }
 
-internal sealed record ProfileDimension(string Name, string Claim, string[]? Ordered, string? Unknown);
+internal sealed record ProfileDimension(string Name, string Claim, string[]? Ordered, string? Unknown, bool Frequent);
+internal sealed record ProfileAdoption(int Level);
+internal sealed record ProfileMasking(string[] Words);
+internal sealed record ProfileTargets(string? SealingDelay, string? ArchiveDelay);
+internal sealed record ProfileFailOpen(string Entity, string ApprovedBy);
+
+internal sealed record ProfileFailurePolicy
+{
+    public ProfileFailOpen[] FailOpenAllowed { get; init; } = [];
+    public string[] AlwaysClosed { get; init; } = [];
+    public int GapAlertPerHour { get; init; } = 10;
+}
 
 internal sealed record ProfileHistoryPermission
 {

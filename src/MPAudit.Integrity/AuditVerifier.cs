@@ -28,10 +28,10 @@ public static class AuditVerifier
 {
     private const int Shown = 100;
 
-    /// <summary>Reads the whole log once, on one snapshot. It changes nothing.</summary>
-    /// <param name="readerConnectionString">The audit database, with the user of the search.</param>
+    /// <summary>Reads the whole log, or its archive, once, on one snapshot. It changes nothing.</summary>
+    /// <param name="readerConnectionString">The audit database, with the user of the search, or the archive, with its reader.</param>
     /// <param name="keys">Every key that has signed a checkpoint. From a place that the administrators of the database cannot change.</param>
-    /// <param name="expected">A checkpoint that was written down, as <c>number:hash</c>. It must still be there.</param>
+    /// <param name="expected">A checkpoint that was written down, or the last one of the ledger, as <c>number:hash</c>. It must still be there.</param>
     /// <param name="cancellationToken">Ends the verification.</param>
     public static async Task<AuditVerification> VerifyAsync(string readerConnectionString, IEnumerable<AuditPublicKey> keys, string? expected = null, CancellationToken cancellationToken = default)
     {
@@ -45,7 +45,7 @@ public static class AuditVerifier
         var version = await AuditDatabase.InstalledVersionAsync(connection, cancellationToken).ConfigureAwait(false);
         if (version < AuditDatabase.CurrentVersion) throw new InvalidOperationException($"The audit database has schema version {version} and this package needs {AuditDatabase.CurrentVersion}.");
         await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken).ConfigureAwait(false);
-        await using (var open = new NpgsqlCommand("SET TRANSACTION READ ONLY; SELECT set_config('mpaudit.verify', 'on', true), mpaudit.is_sealing()", connection, transaction))
+        await using (var open = new NpgsqlCommand("SET TRANSACTION READ ONLY; SELECT set_config('mpaudit.verify', 'on', true), mpaudit.is_sealing() OR mpaudit.is_archive()", connection, transaction))
         {
             await using var reader = await open.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
@@ -56,9 +56,63 @@ public static class AuditVerifier
         return await run.VerifyAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>Compares the end of a log or an archive with a ledger. An archive may be behind it, and the log may not.</summary>
+    internal static async Task<AuditVerification> CompareAsync(AuditVerification result, string readerConnectionString, IAuditLedger ledger, AuditLedgerEntry last, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(readerConnectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var kind = new NpgsqlCommand("SELECT mpaudit.is_archive()", connection);
+        var isArchive = (bool)(await kind.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        var (number, hash) = result.LastCheckpoint is null ? (0, null) : Expected(result.LastCheckpoint);
+        string? problem = null;
+        if (!isArchive && number < last.Number) problem = $"The checkpoints end with number {number}, and the ledger has number {last.Number}.";
+        else if (number > 0 && await ledger.FindAsync(Math.Min(number, last.Number), cancellationToken).ConfigureAwait(false) is var entry && entry?.Hash != (number <= last.Number ? hash : await HashAsync().ConfigureAwait(false)))
+        {
+            problem = $"Checkpoint {Math.Min(number, last.Number)} is not the one in the ledger.";
+        }
+
+        return problem is null ? result : result with { ProblemCount = result.ProblemCount + 1, Problems = [problem, .. result.Problems] };
+
+        async Task<string?> HashAsync()
+        {
+            await using var command = new NpgsqlCommand("SELECT hash FROM mpaudit.checkpoints WHERE number = $1", connection) { Parameters = { new() { Value = last.Number } } };
+            return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as string;
+        }
+    }
+
     internal static (long Number, string Hash) Expected(string text) =>
         text.Split(':', 2) is [var number, { Length: > 0 } hash] && long.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out var value)
             ? (value, hash) : throw new ArgumentException($"'{text}' is not a checkpoint: it is a number, a colon and a hash.");
+
+    /// <summary>The content of a checkpoint, when it has this hash.</summary>
+    internal static CheckpointContent? Content(string json, string hash)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            return PayloadHash.ComputeOf(document.RootElement) == hash ? document.RootElement.Deserialize<CheckpointContent>() : null;
+        }
+        catch (Exception exception) when (exception is JsonException or NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>Whether a stored event is the one with this hash.</summary>
+    internal static bool Same(string json, string source, Guid id, DateTimeOffset time, string hash)
+    {
+        try
+        {
+            var auditEvent = JsonSerializer.Deserialize<AuditEvent>(json)!;
+            return auditEvent.Hash == hash && PayloadHash.IsValid(auditEvent) && auditEvent.Source == source && Guid.TryParse(auditEvent.Id, out var own) && own == id
+                // PostgreSQL keeps microseconds.
+                && auditEvent.Time.UtcTicks / 10 == time.UtcTicks / 10;
+        }
+        catch (Exception exception) when (exception is JsonException or NotSupportedException)
+        {
+            return false;
+        }
+    }
 
     private sealed class Run(NpgsqlConnection connection, NpgsqlTransaction transaction, Dictionary<string, AuditPublicKey> keys, string? expected, long expectedNumber)
     {
@@ -128,20 +182,6 @@ public static class AuditVerifier
 
             if (expectedNumber > last) Problem($"The checkpoints end with number {last}, and number {expectedNumber} was written down.");
             return (product, previous is null ? null : $"{last}:{previous}", count);
-        }
-
-        /// <summary>The content, when it has this hash.</summary>
-        private static CheckpointContent? Content(string json, string hash)
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(json);
-                return PayloadHash.ComputeOf(document.RootElement) == hash ? document.RootElement.Deserialize<CheckpointContent>() : null;
-            }
-            catch (Exception exception) when (exception is JsonException or NotSupportedException or InvalidOperationException)
-            {
-                return null;
-            }
         }
 
         /// <summary>The removals that the seals have to explain, by month. The records and the checkpoints must say the same.</summary>
@@ -253,21 +293,6 @@ public static class AuditVerifier
             }
 
             foreach (var batch in signed.Values.Where(batch => !found.Contains((batch.Scope, batch.Number)))) Problem($"Batch {batch.Number} of {batch.Chain} is missing, with {batch.Events} events.");
-        }
-
-        private static bool Same(string json, string source, Guid id, DateTimeOffset time, string hash)
-        {
-            try
-            {
-                var auditEvent = JsonSerializer.Deserialize<AuditEvent>(json)!;
-                return auditEvent.Hash == hash && PayloadHash.IsValid(auditEvent) && auditEvent.Source == source && Guid.TryParse(auditEvent.Id, out var own) && own == id
-                    // PostgreSQL keeps microseconds.
-                    && auditEvent.Time.UtcTicks / 10 == time.UtcTicks / 10;
-            }
-            catch (Exception exception) when (exception is JsonException or NotSupportedException)
-            {
-                return false;
-            }
         }
 
         private async IAsyncEnumerable<NpgsqlDataReader> RowsAsync(string sql, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken, params object[] values)

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Search, record history and export of the audit log of a product over gRPC, with the same checks as the REST API of MPAudit.AspNetCore.</Description>
+    <!-- The generated types say what the .proto file says. -->
+    <NoWarn>$(NoWarn);CS1591</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- "Both": a caller in .NET can use the generated client from here. The .proto file is in the package for the others. -->
+    <Protobuf Include="Protos/**/*.proto" ProtoRoot="Protos" GrpcServices="Both" />
+    <None Include="Protos/**/*.proto" Pack="true" PackagePath="protos" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../MPAudit.AspNetCore/MPAudit.AspNetCore.csproj" />
+    <MPCoreReference Include="MPCore.Transport.Grpc" />
+    <PackageReference Include="Grpc.AspNetCore" />
+  </ItemGroup>
+</Project>

@@ -82,6 +82,12 @@ internal sealed class AuditRemoval(AuditCollectorOptions options, ILogger<AuditR
             return false;
         }
 
+        if (!await ScalarAsync<bool>(connection, null, "SELECT mpaudit.is_archived($1, $2)", cancellationToken, name, month).ConfigureAwait(false))
+        {
+            logger.LogInformation("Some events of {Class} in {Month:yyyy-MM} are not in the archive yet, so the month is removed later.", name, month);
+            return false;
+        }
+
         if (!await CheckHoldsAsync(connection, name, month, cancellationToken).ConfigureAwait(false)) return true;
         await RunAsync(connection, null, "SELECT mpaudit.authorize_removal($1, $2)", cancellationToken, name, month).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
@@ -94,9 +100,9 @@ internal sealed class AuditRemoval(AuditCollectorOptions options, ILogger<AuditR
                 return false;
             }
         }
-        catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected)
+        catch (PostgresException exception) when (exception.SqlState is PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected or "22MP2")
         {
-            logger.LogInformation("The events of {Class} in {Month:yyyy-MM} are in use, so they are removed later.", name, month);
+            logger.LogInformation("The events of {Class} in {Month:yyyy-MM} are in use or not in the archive yet, so they are removed later.", name, month);
             return false;
         }
 

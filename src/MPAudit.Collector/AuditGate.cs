@@ -129,7 +129,9 @@ internal sealed class AuditGate
             hashes[i++] = hash;
         }
 
-        return SenderOf(message, digest.Source) is null ? Refuse(QuarantineReasons.WrongProducer, digest.Source) : (new AcceptedDigest(id, digest.Source, digest.Data.Number, digest.Time, ids, hashes), null, null);
+        // Named by the service, and shown to whoever looks after the log.
+        if (digest.Data.Settings is { } settings && (settings.Count > 50 || settings.Any(setting => setting.Value is null || setting.Key.Length + setting.Value.Length > 10_000))) return Refuse(QuarantineReasons.Malformed, "settings");
+        return SenderOf(message, digest.Source) is null ? Refuse(QuarantineReasons.WrongProducer, digest.Source) : (new AcceptedDigest(id, digest.Source, digest.Data.Number, digest.Time, ids, hashes, digest.Data.Settings), null, null);
     }
 
     /// <summary>
@@ -164,4 +166,4 @@ internal abstract record Accepted(Guid Id);
 internal sealed record AcceptedEvent(Guid Id, string Scope, AuditEvent Event) : Accepted(Id);
 
 /// <summary>A digest. The hash of an event has the place of its id.</summary>
-internal sealed record AcceptedDigest(Guid Id, string Source, long Number, DateTimeOffset SentAt, Guid[] EventIds, string[] Hashes) : Accepted(Id);
+internal sealed record AcceptedDigest(Guid Id, string Source, long Number, DateTimeOffset SentAt, Guid[] EventIds, string[] Hashes, IReadOnlyDictionary<string, string>? Settings = null) : Accepted(Id);

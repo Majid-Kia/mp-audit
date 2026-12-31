@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["schema", "product", "tenancy", "access", "retention", "producers"],
   "additionalProperties": false,
-  "x-planned": ["adoption", "masking", "delivery", "failurePolicy", "targets", "capacity"],
+  "x-planned": ["delivery", "capacity"],
   "properties": {
     "schema": { "const": "mpaudit.profile/v1" },
     "product": {
@@ -16,6 +16,14 @@
       "properties": {
         "key": { "$ref": "#/$defs/key", "description": "Part of every destination and of every event. Never change it." },
         "environment": { "$ref": "#/$defs/key", "description": "Which environment this file is for. For the reader only: nothing depends on it." }
+      }
+    },
+    "adoption": {
+      "type": "object",
+      "required": ["level"],
+      "additionalProperties": false,
+      "properties": {
+        "level": { "type": "integer", "minimum": 1, "maximum": 3, "description": "1 collects, 2 also seals, 3 also keeps the checkpoints and a copy of the events on servers of other administrators. Unless you say otherwise, 2 with a section integrity and 1 without. A host that lacks a part of its level does not start." }
       }
     },
     "tenancy": {
@@ -63,6 +71,7 @@
               "name": { "$ref": "#/$defs/name", "description": "Its name in the events." },
               "claim": { "$ref": "#/$defs/name", "description": "The claim with the values of the caller." },
               "ordered": { "$ref": "#/$defs/names", "description": "All levels, lowest first. The caller sees their level and those below." },
+              "frequent": { "type": "boolean", "description": "Whether searches are often narrowed by it. true gives it an index, with mpaudit db migrate --profile." },
               "unknown": { "enum": ["hide", "show"], "description": "What happens to an event without a value. Hidden unless you say show." }
             }
           }
@@ -131,8 +140,7 @@
     "integrity": {
       "type": "object",
       "additionalProperties": false,
-      "x-planned": ["signingKey", "archive", "ledger"],
-      "description": "For MPAudit.Integrity, which seals and verifies the events. The host adds it and gives it the key.",
+      "description": "For MPAudit.Integrity, which seals and verifies the events. The host gives it the key and, at level 3, the ledger and the archive.",
       "properties": {
         "batch": {
           "type": "object",
@@ -143,6 +151,45 @@
           }
         },
         "verifyEvery": { "$ref": "#/$defs/duration", "description": "How often the whole log is verified. P1D unless you say otherwise." }
+      }
+    },
+    "masking": {
+      "type": "object",
+      "required": ["words"],
+      "additionalProperties": false,
+      "properties": {
+        "words": { "$ref": "#/$defs/names", "description": "A field with one of these words in its name must be masked, in every service that takes them from its settings." }
+      }
+    },
+    "failurePolicy": {
+      "type": "object",
+      "description": "Every change fails when it cannot be recorded, but for the entities named here.",
+      "additionalProperties": false,
+      "properties": {
+        "failOpenAllowed": {
+          "type": "array",
+          "description": "The entities whose changes are saved all the same, with a gap in the log.",
+          "items": {
+            "type": "object",
+            "required": ["entity", "approvedBy"],
+            "additionalProperties": false,
+            "properties": {
+              "entity": { "$ref": "#/$defs/name", "description": "One of the entityTypes of a producer." },
+              "approvedBy": { "$ref": "#/$defs/name", "description": "Where the approval is written down. For the reader only." }
+            }
+          }
+        },
+        "alwaysClosed": { "$ref": "#/$defs/names", "description": "The entities that nobody may add to failOpenAllowed." },
+        "gapAlertPerHour": { "type": "integer", "minimum": 1, "description": "How many gaps of one service in one hour raise another alert. The first one always raises one. 10 unless you say otherwise." }
+      }
+    },
+    "targets": {
+      "type": "object",
+      "description": "When being late is a reason for an alert.",
+      "additionalProperties": false,
+      "properties": {
+        "sealingDelay": { "$ref": "#/$defs/duration", "description": "How long an event may wait for its seal. Unless you say otherwise, five minutes more than twice integrity.batch.maxAge." },
+        "archiveDelay": { "$ref": "#/$defs/duration", "description": "How long a sealed batch may wait for its copy, at level 3. PT15M unless you say otherwise." }
       }
     },
     "producers": {

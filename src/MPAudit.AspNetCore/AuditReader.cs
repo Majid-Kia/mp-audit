@@ -17,7 +17,7 @@ internal sealed record AuditView(string[] Scopes, IReadOnlyList<(AuditDimension 
 internal sealed class AuditReader(AuditApiOptions options) : IAsyncDisposable
 {
     /// <summary>The schema of the audit database that has everything used here.</summary>
-    public const int RequiredSchema = 6;
+    public const int RequiredSchema = 9;
 
     private static readonly UTF8Encoding Exact = new(false, throwOnInvalidBytes: true);
     private readonly NpgsqlDataSource _source = NpgsqlDataSource.Create(options.ConnectionString);
@@ -149,7 +149,7 @@ internal sealed class AuditReader(AuditApiOptions options) : IAsyncDisposable
     {
         var sql = new Query("""
             SELECT p.source, valid_until IS NOT NULL AND now() < valid_until AND NOT silent AND missing_events = 0 AND missing_digests = 0, checked_at, last_digest_at, silent, missing_events, missing_digests,
-                m.number, m.through, m.sent_at, m.missing
+                m.number, m.through, m.sent_at, m.missing, settings_differ
             FROM mpaudit.producers p LEFT JOIN LATERAL (
                 SELECT number, NULL::bigint AS through, sent_at, missing FROM mpaudit.digests d WHERE d.source = p.source AND overdue
                 UNION ALL SELECT number, nullif(through, number), NULL, NULL FROM mpaudit.missing_digests d WHERE d.source = p.source
@@ -168,7 +168,7 @@ internal sealed class AuditReader(AuditApiOptions options) : IAsyncDisposable
             if (producers.Count == 0 || producers[^1].Producer != name)
             {
                 missing = [];
-                producers.Add(new(name, reader.GetBoolean(1), Moment(2), Moment(3), reader.GetBoolean(4), reader.GetInt64(5), reader.GetInt64(6), missing));
+                producers.Add(new(name, reader.GetBoolean(1), Moment(2), Moment(3), reader.GetBoolean(4), reader.GetInt64(5), reader.GetInt64(6), missing) { SettingsDiffer = reader.GetFieldValue<string[]>(11) });
             }
 
             if (!reader.IsDBNull(7)) missing.Add(new(reader.GetInt64(7), reader.IsDBNull(8) ? null : reader.GetInt64(8), Moment(9), reader.IsDBNull(10) ? null : reader.GetFieldValue<Guid[]>(10)));

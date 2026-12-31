@@ -6,6 +6,7 @@
     <Project Path="src/MPAudit.Collector.RabbitMQ/MPAudit.Collector.RabbitMQ.csproj" />
     <Project Path="src/MPAudit.Collector/MPAudit.Collector.csproj" />
     <Project Path="src/MPAudit.Contracts/MPAudit.Contracts.csproj" />
+    <Project Path="src/MPAudit.Grpc/MPAudit.Grpc.csproj" />
     <Project Path="src/MPAudit.Identity.Keycloak/MPAudit.Identity.Keycloak.csproj" />
     <Project Path="src/MPAudit.Integrity/MPAudit.Integrity.csproj" />
     <Project Path="src/MPAudit.Publishing/MPAudit.Publishing.csproj" />

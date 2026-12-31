@@ -66,6 +66,7 @@ public static class AuditApiExtensions
         {
             services.AddSingleton(_ => new AuditHolds(holds));
             services.AddSingleton<AuditHoldApi>();
+            services.AddSingleton<IHostedService, AuditHoldReviews>();
         }
 
         services.AddSingleton<AuditApi>();
@@ -80,29 +81,7 @@ public static class AuditApiExtensions
     public static RouteGroupBuilder MapMPAudit(this IEndpointRouteBuilder endpoints, string prefix = "/v1/audit")
     {
         ArgumentNullException.ThrowIfNull(endpoints);
-        var known = endpoints.ServiceProvider.GetRequiredService<IServiceProviderIsService>();
-        var options = endpoints.ServiceProvider.GetService<AuditApiOptions>() ?? throw new InvalidOperationException("MapMPAudit needs AddMPAuditApi.");
-        if (endpoints.ServiceProvider.GetRequiredService<IOptions<AuthorizationOptions>>().Value.GetPolicy(MPCoreAuthorizationPolicies.Authenticated) is null)
-        {
-            throw new InvalidOperationException("The audit search needs the roles of MP Core: call AddMPCoreAuthorization.");
-        }
-
-        if (options.SingleTenantId is null && !known.IsService(typeof(ITenantContext)))
-        {
-            throw new InvalidOperationException("The audit search does not know the tenant of a caller: call AddMPCoreTenancyFromClaim, or set SingleTenantId.");
-        }
-
-        // Two claims for one thing: the search would show the tenant of the one the reviewed file does not name.
-        if (options.TenantClaim is { } claim && endpoints.ServiceProvider.GetRequiredService<IOptions<TenantClaimOptions>>().Value.ClaimType is var used && used != claim)
-        {
-            throw new InvalidOperationException($"The audit profile takes the tenant from the claim '{claim}', and this host from '{used}': call AddMPCoreTenancyFromClaim with the TenantClaim of the profile.");
-        }
-
-        if (options.RecordReads && !known.IsService(typeof(IAuditReadRecorder)))
-        {
-            throw new InvalidOperationException("Reads of the audit log are recorded with the business audit of the host: call AddMPCoreAudit, or set RecordReads to false.");
-        }
-
+        var options = Require(endpoints.ServiceProvider);
         var api = endpoints.ServiceProvider.GetRequiredService<AuditApi>();
         var group = endpoints.MapGroup(prefix).WithTags("Audit");
         group.MapGet("search", ([AsParameters] FilterParameters filter, string? limit, string? cursor, HttpContext context) => api.SearchAsync(context, filter, limit, cursor))
@@ -132,6 +111,38 @@ public static class AuditApiExtensions
         return group;
     }
 
+    /// <summary>The options, of a host that has every part the checks depend on.</summary>
+    internal static AuditApiOptions Require(IServiceProvider services)
+    {
+        var known = services.GetRequiredService<IServiceProviderIsService>();
+        var options = services.GetService<AuditApiOptions>() ?? throw new InvalidOperationException("The audit search is not registered: call AddMPAuditApi.");
+        if (services.GetRequiredService<IOptions<AuthorizationOptions>>().Value.GetPolicy(MPCoreAuthorizationPolicies.Authenticated) is null)
+        {
+            throw new InvalidOperationException("The audit search needs the roles of MP Core: call AddMPCoreAuthorization.");
+        }
+
+        if (options.SingleTenantId is null && !known.IsService(typeof(ITenantContext)))
+        {
+            throw new InvalidOperationException("The audit search does not know the tenant of a caller: call AddMPCoreTenancyFromClaim, or set SingleTenantId.");
+        }
+
+        // Two claims for one thing: the search would show the tenant of the one the reviewed file does not name.
+        if (options.TenantClaim is { } claim && services.GetRequiredService<IOptions<TenantClaimOptions>>().Value.ClaimType is var used && used != claim)
+        {
+            throw new InvalidOperationException($"The audit profile takes the tenant from the claim '{claim}', and this host from '{used}': call AddMPCoreTenancyFromClaim with the TenantClaim of the profile.");
+        }
+
+        if (options.RecordReads && !known.IsService(typeof(IAuditReadRecorder)))
+        {
+            throw new InvalidOperationException("Reads of the audit log are recorded with the business audit of the host: call AddMPCoreAudit, or set RecordReads to false.");
+        }
+
+        return options;
+    }
+
+    /// <summary>The names of the policies, for the attributes of the gRPC service.</summary>
+    internal const string SearchPolicy = "MPAudit.Search", HistoryPolicy = "MPAudit.History", ExportPolicy = "MPAudit.Export";
+
     private static string PolicyOf(AuditOperations operation) => "MPAudit." + operation;
 }
 
@@ -146,26 +157,38 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, Hist
     public Task<IResult> SearchAsync(HttpContext context, FilterParameters parameters, string? limit, string? cursor) => AnswerAsync(context, async view =>
     {
         AuditRequests.RequireKnown(context.Request.Query, [.. FilterParameters.Names, "limit", "cursor"]);
-        var page = await reader.SearchAsync(view, AuditRequests.Check(parameters), AuditRequests.Limit(limit), AuditRequests.Cursor<SearchPlace>(cursor), context.RequestAborted).ConfigureAwait(false);
-        await RecordAsync(context, "audit.search", page.Items.Count).ConfigureAwait(false);
-        return Json(page);
+        return Json(await FindAsync(context, Asked(context), view, parameters, limit, cursor).ConfigureAwait(false));
     });
+
+    /// <summary>The answer and its record, for every way to ask. <paramref name="asked"/> is checked already.</summary>
+    public async Task<AuditSearchPage> FindAsync(HttpContext context, IReadOnlyDictionary<string, string> asked, AuditView view, FilterParameters parameters, string? limit, string? cursor)
+    {
+        var page = await reader.SearchAsync(view, AuditRequests.Check(parameters), AuditRequests.Limit(limit), AuditRequests.Cursor<SearchPlace>(cursor), context.RequestAborted).ConfigureAwait(false);
+        await RecordAsync(context, "audit.search", page.Items.Count, asked).ConfigureAwait(false);
+        return page;
+    }
 
     public Task<IResult> HistoryAsync(HttpContext context, string? producer, string? entityType, string? entityId, string? limit, string? cursor) => AnswerAsync(context, async view =>
     {
         AuditRequests.RequireKnown(context.Request.Query, "producer", "entityType", "entityId", "limit", "cursor");
+        return Json(await FollowAsync(context, Asked(context), view, producer, entityType, entityId, limit, cursor).ConfigureAwait(false));
+    });
+
+    /// <summary>As <see cref="FindAsync"/>, for the history of a record.</summary>
+    public async Task<AuditHistoryPage> FollowAsync(HttpContext context, IReadOnlyDictionary<string, string> asked, AuditView view, string? producer, string? entityType, string? entityId, string? limit, string? cursor)
+    {
         // The producer is part of the question: two services may each have a type of the same name.
         var (owner, type, id) = (Required(nameof(producer), producer), Required(nameof(entityType), entityType), Required(nameof(entityId), entityId));
         var (most, after) = (AuditRequests.Limit(limit), AuditRequests.Cursor<HistoryPlace>(cursor));
         // Before the log is read, so that the answer does not tell whether it holds anything about the record.
         var (verdict, visible) = await owners.AskAsync(context, owner, type, id).ConfigureAwait(false);
-        if (verdict == HistoryOwners.Verdict.Denied) return Failure("HISTORY_DENIED", ErrorCategory.Forbidden);
-        if (verdict != HistoryOwners.Verdict.Allowed) return Failure("HISTORY_OWNER_UNAVAILABLE", ErrorCategory.DependencyUnavailable);
+        if (verdict == HistoryOwners.Verdict.Denied) throw Refused("HISTORY_DENIED", ErrorCategory.Forbidden);
+        if (verdict != HistoryOwners.Verdict.Allowed) throw Refused("HISTORY_OWNER_UNAVAILABLE", ErrorCategory.DependencyUnavailable);
         var page = await reader.HistoryAsync(view, owner, type, id, most, after, context.RequestAborted).ConfigureAwait(false);
         if (visible is not null) page = page with { Items = [.. page.Items.Select(item => HistoryOwners.Reduce(item, visible))] };
-        await RecordAsync(context, "audit.history", page.Items.Count).ConfigureAwait(false);
-        return Json(page);
-    });
+        await RecordAsync(context, "audit.history", page.Items.Count, asked).ConfigureAwait(false);
+        return page;
+    }
 
     public Task<IResult> QuarantineAsync(HttpContext context, string? destination, string? reason, string? from, string? to, string? limit, string? cursor) => PlatformAsync(context, async () =>
     {
@@ -205,49 +228,91 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, Hist
     {
         AuditRequests.RequireKnown(context.Request.Query, [.. FilterParameters.Names, "format"]);
         if (format is not (null or "ndjson" or "csv")) throw new InvalidAuditRequestException("format", "INVALID_VALUE");
+        var (export, attempt) = await OpenAsync(context, Asked(context), view, parameters).ConfigureAwait(false);
+        return new ExportResult(this, export, attempt, format == "csv");
+    });
+
+    /// <summary>Opens an export and records it, committed before the first byte leaves. Give it to <see cref="SendAsync"/>.</summary>
+    public async Task<(AuditReader.Export Export, AuditReadAttempt? Attempt)> OpenAsync(HttpContext context, IReadOnlyDictionary<string, string> asked, AuditView view, FilterParameters parameters)
+    {
         var filter = AuditRequests.Check(parameters);
         _ = Required("from", parameters.From);
         _ = Required("to", parameters.To);
-        var export = await reader.ExportAsync(view, filter, context.RequestAborted).ConfigureAwait(false);
-        if (export is null) return Failure("EXPORT_TOO_LARGE", ErrorCategory.Precondition);
+        var export = await reader.ExportAsync(view, filter, context.RequestAborted).ConfigureAwait(false) ?? throw Refused("EXPORT_TOO_LARGE", ErrorCategory.Precondition);
         try
         {
-            // Committed before the first byte leaves.
-            var attempt = await StartAsync(context, export.Count).ConfigureAwait(false);
-            return new ExportResult(this, export, attempt, format == "csv");
+            return (export, await StartAsync(context, export.Count, asked).ConfigureAwait(false));
         }
         catch
         {
             await export.DisposeAsync().ConfigureAwait(false);
             throw;
         }
-    });
+    }
+
+    /// <summary>Sends an export event by event, and records how it ended. False when it broke off: the caller must not close the answer in order then.</summary>
+    public async Task<bool> SendAsync(HttpContext context, AuditReader.Export export, AuditReadAttempt? attempt, Func<string, Task> send, Func<Task>? last = null)
+    {
+        await using var owned = export.ConfigureAwait(false);
+        long sent = 0;
+        try
+        {
+            await foreach (var line in export.LinesAsync(context.RequestAborted).ConfigureAwait(false))
+            {
+                await send(line).ConfigureAwait(false);
+                sent++;
+            }
+
+            if (last is not null) await last().ConfigureAwait(false);
+            await CompleteAsync(context, attempt, AuditOutcome.Succeeded, sent).ConfigureAwait(false);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            logger.LogError(exception, "An export of the audit log broke off after {Sent} of {Count} events.", sent, export.Count);
+            await CompleteAsync(context, attempt, AuditOutcome.Failed, sent).ConfigureAwait(false);
+            return false;
+        }
+    }
 
     public async Task<IResult> AnswerAsync(HttpContext context, Func<AuditView, Task<IResult>> answer)
     {
         context.Response.Headers.CacheControl = "no-store";
-        if (ViewOf(context) is not { } view) return Failure("NO_READABLE_SCOPE", ErrorCategory.Forbidden);
+        try
+        {
+            return await GuardAsync(context, answer).ConfigureAwait(false);
+        }
+        catch (ResultFailureException refused)
+        {
+            return Result.FromFailure(refused.Failure).ToHttpResult();
+        }
+    }
+
+    /// <summary>Runs <paramref name="answer"/> with what the caller may see. Whatever is not a defect comes out as a <see cref="ResultFailureException"/>.</summary>
+    public async Task<T> GuardAsync<T>(HttpContext context, Func<AuditView, Task<T>> answer)
+    {
+        if (ViewOf(context) is not { } view) throw Refused("NO_READABLE_SCOPE", ErrorCategory.Forbidden);
         try
         {
             return await answer(view).ConfigureAwait(false);
         }
         catch (InvalidAuditRequestException invalid)
         {
-            return invalid.ToResult().ToHttpResult();
+            throw new ResultFailureException(invalid.ToFailure());
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.QueryCanceled)
         {
-            return Failure("QUERY_TOO_SLOW", ErrorCategory.Deadline);
+            throw Refused("QUERY_TOO_SLOW", ErrorCategory.Deadline);
         }
         catch (NpgsqlException exception) when (IsAway(exception))
         {
             logger.LogError(exception, "The audit database does not answer.");
-            return Failure("AUDIT_DATABASE_UNAVAILABLE", ErrorCategory.DependencyUnavailable);
+            throw Refused("AUDIT_DATABASE_UNAVAILABLE", ErrorCategory.DependencyUnavailable);
         }
         catch (AuditCapacityExceededException)
         {
             // Not logged for each request: whoever keeps the limit has said it once.
-            return Failure("AUDIT_BACKLOG_FULL", ErrorCategory.DependencyUnavailable);
+            throw Refused("AUDIT_BACKLOG_FULL", ErrorCategory.DependencyUnavailable);
         }
     }
 
@@ -273,18 +338,18 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, Hist
     }
 
     /// <summary>Records a read, then lets its data go. A failure leaves the caller without data.</summary>
-    public async Task RecordAsync(HttpContext context, string action, long count)
+    public async Task RecordAsync(HttpContext context, string action, long count, IReadOnlyDictionary<string, string>? asked = null)
     {
         if (!options.RecordReads) return;
         using var scope = PlatformScope(context);
-        await context.RequestServices.GetRequiredService<IAuditReadRecorder>().RecordReadAsync(Module, action, metadata: Described(context, count), cancellationToken: context.RequestAborted).ConfigureAwait(false);
+        await context.RequestServices.GetRequiredService<IAuditReadRecorder>().RecordReadAsync(Module, action, metadata: Described(asked ?? Asked(context), count), cancellationToken: context.RequestAborted).ConfigureAwait(false);
     }
 
-    private async Task<AuditReadAttempt?> StartAsync(HttpContext context, long count)
+    private async Task<AuditReadAttempt?> StartAsync(HttpContext context, long count, IReadOnlyDictionary<string, string> asked)
     {
         if (!options.RecordReads) return null;
         using var scope = PlatformScope(context);
-        return await context.RequestServices.GetRequiredService<IAuditReadRecorder>().StartReadAsync(Module, "audit.export", metadata: Described(context, count), cancellationToken: context.RequestAborted).ConfigureAwait(false);
+        return await context.RequestServices.GetRequiredService<IAuditReadRecorder>().StartReadAsync(Module, "audit.export", metadata: Described(asked, count), cancellationToken: context.RequestAborted).ConfigureAwait(false);
     }
 
     private async Task CompleteAsync(HttpContext context, AuditReadAttempt? attempt, AuditOutcome outcome, long sent)
@@ -300,26 +365,31 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, Hist
     /// <summary>A reader without a tenant reads the platform, and MP Core must be told so: it refuses a record that belongs nowhere.</summary>
     private IDisposable? PlatformScope(HttpContext context) => TenantOf(context) is null ? AuditPlatformScope.Enter() : null;
 
-    /// <summary>
-    /// What was asked, and how much was returned. The record that was looked at is described here and not as the entity
-    /// of the event: the collector accepts from a producer only the entity types it owns.
-    /// </summary>
-    private static Dictionary<string, string> Described(HttpContext context, long count)
+    /// <summary>What was asked over HTTP: "query.name" and "path.name". Without the place a page begins, which says nothing to a person.</summary>
+    private static Dictionary<string, string> Asked(HttpContext context)
     {
         var asked = context.Request.Query.Where(parameter => !parameter.Key.Equals("cursor", StringComparison.OrdinalIgnoreCase))
             .ToDictionary(parameter => "query." + parameter.Key, parameter => parameter.Value.ToString());
         foreach (var (name, value) in context.Request.RouteValues) asked["path." + name] = value?.ToString() ?? "";
-        asked["events"] = count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return asked;
     }
+
+    /// <summary>
+    /// What was asked, and how much was returned. The record that was looked at is described here and not as the entity
+    /// of the event: the collector accepts from a producer only the entity types it owns.
+    /// </summary>
+    private static Dictionary<string, string> Described(IReadOnlyDictionary<string, string> asked, long count) =>
+        new(asked) { ["events"] = count.ToString(System.Globalization.CultureInfo.InvariantCulture) };
 
     private static string Required(string name, string? value) => value ?? throw new InvalidAuditRequestException(name, "REQUIRED");
 
     /// <summary>With settings of its own: those of the host must not change the contract.</summary>
     public static IResult Json<T>(T page) => Results.Json(page, JsonSerializerOptions.Default);
 
-    public static IResult Failure(string code, ErrorCategory category) =>
-        Result.FromFailure(new FailureDescriptor(new ErrorIdentity("mpaudit", code), category, new FailureMessageDescriptor("mpaudit." + code.ToLowerInvariant()))).ToHttpResult();
+    public static IResult Failure(string code, ErrorCategory category) => Result.FromFailure(Refused(code, category).Failure).ToHttpResult();
+
+    private static ResultFailureException Refused(string code, ErrorCategory category) =>
+        new(new FailureDescriptor(new ErrorIdentity("mpaudit", code), category, new FailureMessageDescriptor("mpaudit." + code.ToLowerInvariant())));
 
     /// <summary>
     /// Sends an export line by line. When it breaks off, the connection is cut and not closed in order, because a file
@@ -329,33 +399,26 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, Hist
     {
         public async Task ExecuteAsync(HttpContext context)
         {
-            await using var owned = export.ConfigureAwait(false);
-            long sent = 0;
-            try
+            var response = context.Response;
+            response.ContentType = csv ? Csv + "; charset=utf-8" : Lines;
+            response.Headers.ContentDisposition = $"attachment; filename=\"audit.{(csv ? "csv" : "ndjson")}\"";
+            var header = csv ? AuditCsv.Header + "\r\n" : "";
+            var whole = await api.SendAsync(context, export, attempt, line => WriteAsync(csv ? AuditCsv.Row(JsonSerializer.Deserialize<AuditEvent>(line)!) + "\r\n" : line + "\n"), async () =>
             {
-                context.Response.ContentType = csv ? Csv + "; charset=utf-8" : Lines;
-                context.Response.Headers.ContentDisposition = $"attachment; filename=\"audit.{(csv ? "csv" : "ndjson")}\"";
-                if (csv) await context.Response.WriteAsync(AuditCsv.Header + "\r\n", Encoding.UTF8, context.RequestAborted).ConfigureAwait(false);
-                await foreach (var line in export.LinesAsync(context.RequestAborted).ConfigureAwait(false))
-                {
-                    var text = csv ? AuditCsv.Row(JsonSerializer.Deserialize<AuditEvent>(line)!) + "\r\n" : line + "\n";
-                    await context.Response.WriteAsync(text, Encoding.UTF8, context.RequestAborted).ConfigureAwait(false);
-                    sent++;
-                }
+                // Of an export without an event.
+                await WriteAsync("").ConfigureAwait(false);
+                await response.Body.FlushAsync(context.RequestAborted).ConfigureAwait(false);
+            }).ConfigureAwait(false);
 
-                await context.Response.Body.FlushAsync(context.RequestAborted).ConfigureAwait(false);
-                await api.CompleteAsync(context, attempt, AuditOutcome.Succeeded, sent).ConfigureAwait(false);
-            }
-            catch (Exception exception)
+            async Task WriteAsync(string text)
             {
-                context.Abort();
-                api.Logger.LogError(exception, "An export of the audit log broke off after {Sent} of {Count} events.", sent, export.Count);
-                await api.CompleteAsync(context, attempt, AuditOutcome.Failed, sent).ConfigureAwait(false);
+                await response.WriteAsync(header + text, Encoding.UTF8, context.RequestAborted).ConfigureAwait(false);
+                header = "";
             }
+
+            if (!whole) context.Abort();
         }
     }
-
-    private ILogger Logger => logger;
 }
 
 /// <summary>Checks the audit database before the host takes requests.</summary>

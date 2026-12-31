@@ -11,22 +11,34 @@ namespace MPAudit.Cli;
 /// <summary>The mpaudit command.</summary>
 internal static class Commands
 {
-    public const string Database = "MPAUDIT_DATABASE", Url = "MPAUDIT_URL", Token = "MPAUDIT_TOKEN";
+    public const string Database = "MPAUDIT_DATABASE", Url = "MPAUDIT_URL", Token = "MPAUDIT_TOKEN", Ledger = "MPAUDIT_LEDGER";
 
     private const string Usage = $"""
         mpaudit profile validate <file>            Checks an audit profile.
         mpaudit profile render <file> <producer>   Writes the settings of one service as JSON.
 
-        mpaudit db migrate [--collector <user>] [--reader <user>] [--holds <user>] [--removal <user>] [--sealer <user>]
+        mpaudit db migrate [--collector <user>] [--reader <user>] [--holds <user>] [--removal <user>] [--sealer <user>] [--profile <file>]
                                                    Brings the audit database to the schema of this version, and gives the
                                                    existing database users their rights. Naming a
-                                                   sealer starts the sealing, for good.
+                                                   sealer starts the sealing, for good. The profile says
+                                                   which access dimensions get an index.
           {Database}   The connection string, with a user that may change the schema.
+
+        mpaudit archive migrate --archiver <user> --reader <user> --profile <file>
+                                                   Makes or brings up to date the archive of level 3, with the periods of
+                                                   the profile.
+          {Database}   The connection string of the archive, with a user that may change its schema.
+
+        mpaudit ledger migrate --writer <user> [--reader <user>]
+                                                   Makes the ledger of level 3.
+          {Ledger}     The connection string of the ledger, with a user that may change its schema.
 
         mpaudit verify <key file>... [--expect <checkpoint>]
                                                    Checks every stored event and every seal with the public keys. Give it
                                                    a checkpoint that an earlier run printed: it must still be there.
-          {Database}   The connection string, with the user of the search.
+          {Database}   The connection string, with the user of the search; or that of the archive, with its reader.
+          {Ledger}     If set, the connection string of the ledger. Its last checkpoint must be there too, or in the
+                       archive the one with the same number.
 
         mpaudit hold list [--state <state>] [--review-due]
         mpaudit hold show <id>
@@ -53,9 +65,18 @@ internal static class Commands
                 case ["profile", "render", var file, var producer]:
                     await output.WriteLineAsync(AuditProfile.Load(file).SettingsFor(producer)).ConfigureAwait(false);
                     return 0;
-                case ["db", "migrate", .. var options] when Options(options, "--collector", "--reader", "--holds", "--removal", "--sealer") is { } users:
-                    var applied = await AuditDatabase.MigrateAsync(Required(Database), users.GetValueOrDefault("--collector"), users.GetValueOrDefault("--reader"), users.GetValueOrDefault("--holds"), users.GetValueOrDefault("--removal"), users.GetValueOrDefault("--sealer"), cancellationToken).ConfigureAwait(false);
+                case ["db", "migrate", .. var options] when Options(options, "--collector", "--reader", "--holds", "--removal", "--sealer", "--profile") is { } users:
+                    var applied = await AuditDatabase.MigrateAsync(Required(Database), users.GetValueOrDefault("--collector"), users.GetValueOrDefault("--reader"), users.GetValueOrDefault("--holds"), users.GetValueOrDefault("--removal"), users.GetValueOrDefault("--sealer"),
+                        users.TryGetValue("--profile", out var from) ? AuditProfile.Load(from).FrequentDimensions : null, cancellationToken).ConfigureAwait(false);
                     await output.WriteLineAsync($"The audit database has schema version {AuditDatabase.CurrentVersion}. Migrations applied: {applied}.").ConfigureAwait(false);
+                    return 0;
+                case ["archive", "migrate", .. var options] when Options(options, "--archiver", "--reader", "--profile") is { Count: 3 } given:
+                    var made = await AuditDatabase.MigrateArchiveAsync(Required(Database), AuditProfile.Load(given["--profile"]).RetentionPeriods, given["--archiver"], given["--reader"], cancellationToken).ConfigureAwait(false);
+                    await output.WriteLineAsync($"The archive has schema version {AuditDatabase.CurrentVersion}. Migrations applied: {made}.").ConfigureAwait(false);
+                    return 0;
+                case ["ledger", "migrate", .. var options] when Options(options, "--writer", "--reader") is { } roles && roles.TryGetValue("--writer", out var writer):
+                    await PostgreSqlAuditLedger.MigrateAsync(Required(Ledger), writer, roles.GetValueOrDefault("--reader"), cancellationToken).ConfigureAwait(false);
+                    await output.WriteLineAsync("The ledger is ready.").ConfigureAwait(false);
                     return 0;
                 case ["verify", .. var files, "--expect", var checkpoint] when IsFiles(files):
                     return await VerifyAsync(files, checkpoint).ConfigureAwait(false);
@@ -94,7 +115,12 @@ internal static class Commands
 
         async Task<int> VerifyAsync(string[] files, string? checkpoint)
         {
-            var result = await AuditVerifier.VerifyAsync(Required(Database), files.Select(AuditPublicKey.FromFile), checkpoint, cancellationToken).ConfigureAwait(false);
+            var (last, keys) = ((AuditLedgerEntry?)null, files.Select(AuditPublicKey.FromFile).ToArray());
+            await using var ledger = environment(Ledger) is { Length: > 0 } address ? new PostgreSqlAuditLedger(address) : null;
+            // Read first: the log has whatever the ledger had before.
+            if (ledger is not null) last = await ledger.LastAsync(cancellationToken).ConfigureAwait(false);
+            var result = await AuditVerifier.VerifyAsync(Required(Database), keys, checkpoint, cancellationToken).ConfigureAwait(false);
+            if (last is not null) result = await AuditVerifier.CompareAsync(result, Required(Database), ledger!, last, cancellationToken).ConfigureAwait(false);
             await output.WriteLineAsync($"""
                 Product:       {result.Product ?? "nothing is sealed yet"}
                 Checkpoints:   {result.Checkpoints}, the last is {result.LastCheckpoint ?? "none"}

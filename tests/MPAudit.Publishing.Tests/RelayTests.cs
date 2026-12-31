@@ -132,6 +132,67 @@ public sealed class RelayTests : IAsyncLifetime
         AssertReported(messages, _service.Digests(4));
     }
 
+    /// <summary>A record can be changed before it is sent, and then nobody would notice: so PostgreSQL refuses it.</summary>
+    [IntegrationFact]
+    public async Task A_record_of_the_service_can_only_be_marked_as_sent_and_deleted_only_by_the_relay()
+    {
+        var writer = await _service.StartAsync(relay: false);
+        await Service.PlaceAsync(writer, new PlaceOrder("1"));
+        await writer.StopAsync();
+        const string Clean = "SELECT set_config('mpaudit.cleanup', 'on', true); ", Delete = "DELETE FROM audit.entries";
+        foreach (var sql in new[]
+        {
+            "UPDATE audit.entries SET \"Changes\" = '[]'", "UPDATE audit.entries SET \"SentAtUtc\" = now(), \"EntityId\" = '9'", Delete, "TRUNCATE audit.entries",
+            // Not even the relay deletes what is not sent, or empties the table.
+            Clean + Delete, Clean + "TRUNCATE audit.entries",
+        }) Assert.Contains("never changed or deleted", (await Assert.ThrowsAsync<Npgsql.PostgresException>(() => _service.SqlAsync(sql))).MessageText);
+        await _service.SqlAsync("UPDATE audit.entries SET \"SentAtUtc\" = now()");
+        await Assert.ThrowsAsync<Npgsql.PostgresException>(() => _service.SqlAsync(Delete));
+        await _service.SqlAsync(Clean + Delete);
+        // The permission ends with its transaction.
+        await writer.StopAsync();
+        Assert.Equal(0, await _service.CountAsync("audit.entries"));
+    }
+
+    [IntegrationFact]
+    public async Task A_service_without_that_protection_says_so_and_a_migration_can_add_and_remove_it()
+    {
+        Assert.Empty(await WarningsAsync());
+        await RunAsync(migration => migration.UnprotectMPAuditRecords());
+        Assert.Single(await WarningsAsync());
+        await RunAsync(migration => migration.ProtectMPAuditRecords());
+        await RunAsync(migration => migration.ProtectMPAuditRecords());
+        Assert.Empty(await WarningsAsync());
+
+        async Task RunAsync(Action<Microsoft.EntityFrameworkCore.Migrations.MigrationBuilder> migrate)
+        {
+            var builder = new Microsoft.EntityFrameworkCore.Migrations.MigrationBuilder("Npgsql.EntityFrameworkCore.PostgreSQL");
+            migrate(builder);
+            await _service.SqlAsync(Assert.IsType<Microsoft.EntityFrameworkCore.Migrations.Operations.SqlOperation>(Assert.Single(builder.Operations)).Sql);
+        }
+
+        async Task<IEnumerable<string>> WarningsAsync()
+        {
+            var log = new Recorder();
+            _service.Logs = log;
+            var host = await _service.StartAsync();
+            // The second start sees the warning after about this long, so its absence in the others means something.
+            await Task.Delay(2000);
+            await host.StopAsync();
+            return log.Entries.Where(entry => entry.Contains("ProtectMPAuditRecords"));
+        }
+    }
+
+    [IntegrationFact]
+    public async Task A_digest_says_what_the_service_runs_with()
+    {
+        _service.Configure = audit => (audit.KeepConfirmed, audit.MaxBacklogBytes) = (null, 7_000_000);
+        await _service.StartAsync();
+        var settings = Assert.Single(_service.Digests(0)).Data.Settings!;
+        Assert.Equal("failurePolicy.alwaysClosed=;failurePolicy.failOpenAllowed=;localRecords.keepConfirmed=none;localRecords.maxBacklogBytes=7000000;retention.default=standard;tenancy.defaultTenant=only",
+            string.Join(";", settings.OrderBy(setting => setting.Key, StringComparer.Ordinal).Select(setting => $"{setting.Key}={setting.Value}")));
+    }
+
     [IntegrationFact]
     public async Task Two_replicas_send_a_backlog_larger_than_a_batch_once()
     {

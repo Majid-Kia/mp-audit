@@ -41,6 +41,8 @@ public sealed class AuditHost : IAsyncDisposable
     public string Topic => AuditContract.EventsDestination(Product, Producer);
     /// <summary>Whether the host creates missing topics itself. In production an operator often does it.</summary>
     public bool CreatesTopics { get; set; } = true;
+    /// <summary>What the collector takes instead of what this class says.</summary>
+    public AuditProfile? Profile { get; set; }
     /// <summary>Another broker than Kafka, with its routes.</summary>
     public Action<WolverineOptions>? Transport { get; set; }
     /// <summary>Kafka settings the host makes for all its consumers, as it would make its credentials.</summary>
@@ -90,7 +92,7 @@ public sealed class AuditHost : IAsyncDisposable
         await admin.CreateTopicsAsync([new TopicSpecification { Name = Topic, NumPartitions = partitions, ReplicationFactor = 1 }]);
     }
 
-    public async Task<IHost> StartAsync(Action<AuditCollectorOptions>? configure = null, Action<WolverineOptions, AuditCollectorOptions>? listen = null)
+    public async Task<IHost> StartAsync(Action<AuditCollectorOptions>? configure = null, Action<WolverineOptions, AuditCollectorOptions>? listen = null, Action<IServiceCollection>? services = null)
     {
         var host = Host.CreateDefaultBuilder()
             .ConfigureLogging(logging => logging.ClearProviders().AddProvider(new Recorder(Log)))
@@ -104,17 +106,23 @@ public sealed class AuditHost : IAsyncDisposable
                     var audit = options.AddMPAuditCollector(collector =>
                     {
                         (collector.Product, collector.ConnectionString, collector.RetryDelay) = (Product, CollectorConnection, TimeSpan.FromMilliseconds(200));
-                        collector.RetentionClasses.UnionWith(["standard", "financial"]);
-                        collector.AddProducer(Producer, ["Order"]);
+                        if (Profile is null)
+                        {
+                            collector.RetentionClasses.UnionWith(["standard", "financial"]);
+                            collector.AddProducer(Producer, ["Order"]);
+                        }
+                        else collector.UseProfile(Profile);
+
                         configure?.Invoke(collector);
                     });
                     if (listen is null) options.ListenToMPAuditOnKafka(audit);
                     else listen(options, audit);
                 })
-            .ConfigureServices(services =>
+            .ConfigureServices(all =>
             {
-                services.AddSingleton(TimeProvider.System);
-                services.AddMPCoreWolverineDbContext<HostContext>((_, options) => options.UseNpgsql(Business));
+                services?.Invoke(all);
+                all.AddSingleton(TimeProvider.System);
+                all.AddMPCoreWolverineDbContext<HostContext>((_, options) => options.UseNpgsql(Business));
             })
             .Build();
         _hosts.Add(host);

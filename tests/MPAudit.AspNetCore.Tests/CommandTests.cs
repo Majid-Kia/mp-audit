@@ -49,6 +49,78 @@ public sealed class CommandTests : SearchTest
         }
     }
 
+    /// <summary>Level 3 from the command line: the archive, the ledger, and the verification of both with it.</summary>
+    [IntegrationFact]
+    public async Task The_archive_and_the_ledger_are_made_and_compared_from_the_command_line()
+    {
+        var name = Guid.NewGuid().ToString("N");
+        var folder = Directory.CreateTempSubdirectory();
+        string On(string connection, string database) => new NpgsqlConnectionStringBuilder(connection) { Database = database + "_" + name, Pooling = false }.ConnectionString;
+        await Audit.SqlAsync($"CREATE DATABASE archive_{name}");
+        await Audit.SqlAsync($"CREATE DATABASE ledger_{name}");
+        try
+        {
+            using var key = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+            string own = Path.Combine(folder.FullName, "private.pem"), profile = Path.Combine(folder.FullName, "audit-profile.yaml");
+            await File.WriteAllTextAsync(own, key.ExportPkcs8PrivateKeyPem());
+            await File.WriteAllTextAsync(profile, """
+                schema: mpaudit.profile/v1
+                product: { key: shop }
+                tenancy: { mode: single, defaultTenant: only }
+                access: { roles: { auditor: [search] }, dimensions: [{ name: region, claim: region, frequent: true }] }
+                retention: { classes: { standard: P1Y, financial: P5Y }, default: standard }
+                producers: [{ name: orders, entityTypes: [Order] }]
+                """);
+            await Audit.StartSealingAsync();
+            Dictionary<string, string> admin = new() { [Commands.Database] = On(Audit.Admin, "archive"), [Commands.Ledger] = On(Audit.Admin, "ledger") };
+            Assert.EndsWith($"applied: {AuditDatabase.CurrentVersion}.", (await RunAsync(admin, "archive", "migrate", "--archiver", Audit.SealerRole, "--reader", Audit.ReaderRole, "--profile", profile)).Output.Trim());
+            Assert.Equal((0, "The ledger is ready.", ""), (await RunAsync(admin, "ledger", "migrate", "--writer", Audit.SealerRole, "--reader", Audit.ReaderRole)) is var (made, said, wrong) ? (made, said.Trim(), wrong) : default);
+            Assert.Equal((2, 2), ((await RunAsync(admin, "archive", "migrate", "--archiver", Audit.SealerRole)).Exit, (await RunAsync(admin, "ledger", "migrate", "--reader", Audit.ReaderRole)).Exit));
+            Assert.Equal(0, (await RunAsync(new() { [Commands.Database] = Audit.Admin }, "db", "migrate", "--profile", profile)).Exit);
+            Assert.Equal(1, await Audit.CountAsync("pg_indexes WHERE tablename = 'events' AND indexname LIKE 'events_access_%'"));
+
+            using var signer = new FileAuditSigner(own);
+            await using var ledger = new PostgreSqlAuditLedger(On(Audit.SealerConnection, "ledger"));
+            var options = new AuditIntegrityOptions
+            {
+                Product = Audit.Product, ConnectionString = Audit.SealerConnection, ReaderConnectionString = Audit.ReaderConnection, Signer = signer, Ledger = ledger,
+                Archive = new(On(Audit.SealerConnection, "archive"), On(Audit.ReaderConnection, "archive")),
+            };
+            options.PublicKeys.Add(AuditPublicKey.FromFile(own));
+            await using var sealer = new AuditSealer(options, NullLogger<AuditSealer>.Instance, TimeProvider.System);
+            await using var copier = new AuditCopier(options, NullLogger<AuditCopier>.Instance);
+            async Task SealAsync(string id)
+            {
+                await Audit.StoreAsync(Audit.Event(id));
+                await sealer.SealAsync(default);
+            }
+
+            await SealAsync("1");
+            await copier.CopyAsync(default);
+            await SealAsync("2");
+            Dictionary<string, string> log = new() { [Commands.Database] = Audit.ReaderConnection, [Commands.Ledger] = On(Audit.ReaderConnection, "ledger") };
+            Dictionary<string, string> archive = new(log) { [Commands.Database] = On(Audit.ReaderConnection, "archive") };
+            // The log is ahead of the ledger, and the archive behind it.
+            Assert.Equal((0, ""), (await RunAsync(log, "verify", own)) is var (exit, _, error) ? (exit, error) : default);
+            await ledger.AppendAsync((await copier.FindAsync(2))!, default);
+            Assert.Equal((0, 0), ((await RunAsync(log, "verify", own)).Exit, (await RunAsync(archive, "verify", own)).Exit));
+
+            // The newest are taken away, and other ones sealed in their place.
+            await Audit.SqlAsync("DELETE FROM mpaudit.events WHERE entity_id = '2'; DELETE FROM mpaudit.batches WHERE number = 2; DELETE FROM mpaudit.checkpoints WHERE number = 2");
+            Assert.Contains("The checkpoints end with number 1, and the ledger has number 2.", (await RunAsync(log, "verify", own)).Error);
+            await SealAsync("3");
+            await SealAsync("4");
+            Assert.Equal(0, (await RunAsync(new() { [Commands.Database] = Audit.ReaderConnection }, "verify", own)).Exit);
+            Assert.Contains("Checkpoint 2 is not the one in the ledger.", (await RunAsync(log, "verify", own)).Error);
+        }
+        finally
+        {
+            folder.Delete(true);
+            await Audit.SqlAsync($"DROP DATABASE archive_{name} WITH (FORCE)");
+            await Audit.SqlAsync($"DROP DATABASE ledger_{name} WITH (FORCE)");
+        }
+    }
+
     [IntegrationFact]
     public async Task The_log_is_verified_from_the_command_line()
     {

@@ -4,6 +4,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using MPAudit.Contracts;
+using MPCore.Audit;
 using MPCore.Audit.EntityFrameworkCore;
 using Wolverine;
 using Wolverine.EntityFrameworkCore;
@@ -52,13 +53,14 @@ internal sealed class AuditReceiptExtension : IWolverineExtension
 }
 
 /// <summary>Numbers and sends the digests, always in the transaction of what they report, and does what the audit log answers.</summary>
-internal sealed class AuditDigests<TContext>(AuditPublishingOptions options, AuditOutbox sending, IServiceScopeFactory scopes, IWolverineRuntime runtime, ILogger<AuditDigests<TContext>> logger, TimeProvider? time = null) : IAuditResend
+internal sealed class AuditDigests<TContext>(AuditPublishingOptions options, AuditOutbox sending, IServiceScopeFactory scopes, IWolverineRuntime runtime, ILogger<AuditDigests<TContext>> logger, AuditPolicy policy, TimeProvider? time = null) : IAuditResend
     where TContext : DbContext
 {
     private readonly TimeProvider _clock = time ?? TimeProvider.System;
     private static readonly TimeSpan LongestWait = TimeSpan.FromDays(1);
     private DateTimeOffset _nextLook;
     private DateTimeOffset _nextMaintenance;
+    private bool _protectionKnown;
 
     /// <summary>Call it last: from here to the commit, other replicas wait for the number.</summary>
     public async Task ReportAsync(RelayContext context, DbContextOutbox outbox, IReadOnlyDictionary<string, string> events, CancellationToken cancellationToken)
@@ -184,6 +186,12 @@ internal sealed class AuditDigests<TContext>(AuditPublishingOptions options, Aud
         _nextMaintenance = now + options.MaintenanceInterval;
         var full = await InTransactionAsync(async (context, outbox) =>
         {
+            if (!_protectionKnown && !await AuditProtection.IsOnAsync(context, cancellationToken).ConfigureAwait(false))
+            {
+                logger.LogWarning("PostgreSQL does not protect the audit records of this service: a statement could change one before it is sent. Call ProtectMPAuditRecords in a migration.");
+            }
+
+            _protectionKnown = true;
             if (!await context.Database.SqlQueryRaw<bool>("SELECT pg_try_advisory_xact_lock(hashtextextended('mpaudit.maintenance', 0)) AS \"Value\"").SingleAsync(cancellationToken).ConfigureAwait(false)) return false;
             var unconfirmed = !send ? [] : await context.Set<AuditSentDigest>().Where(digest => digest.SendAgainAtUtc <= now).OrderBy(digest => digest.SendAgainAtUtc).Take(Most).ToListAsync(cancellationToken).ConfigureAwait(false);
             foreach (var digest in unconfirmed)
@@ -210,6 +218,7 @@ internal sealed class AuditDigests<TContext>(AuditPublishingOptions options, Aud
         var old = await context.Set<AuditSentDigest>().AsNoTracking().Where(digest => digest.ConfirmedAtUtc <= before && digest.Number < last)
             .OrderBy(digest => digest.ConfirmedAtUtc).Take(most).ToListAsync(cancellationToken).ConfigureAwait(false);
         if (old.Count == 0) return false;
+        await AuditProtection.AllowCleanupAsync(context, cancellationToken).ConfigureAwait(false);
         Guid[] ids = [.. old.SelectMany(EventsOf)];
         long[] numbers = [.. old.Select(digest => digest.Number)];
         // The digests first: one that is being sent again at this moment is not confirmed any more, and stays with its records.
@@ -279,6 +288,8 @@ internal sealed class AuditDigests<TContext>(AuditPublishingOptions options, Aud
     private ValueTask PublishAsync(DbContextOutbox outbox, AuditSentDigest sent) => outbox.PublishAsync(new AuditDigest
     {
         Id = sent.Id.ToString(), Source = AuditContract.SourceOf(options.Product, options.Producer), Time = sent.SentAtUtc.ToUniversalTime(),
-        Data = new(sent.Number, JsonSerializer.Deserialize<Dictionary<string, string>>(sent.Events)!),
+        Data = new(sent.Number, JsonSerializer.Deserialize<Dictionary<string, string>>(sent.Events)!) { Settings = _settings },
     }, new DeliveryOptions { PartitionKey = "digest" });
+
+    private readonly Dictionary<string, string> _settings = options.Settings(policy);
 }

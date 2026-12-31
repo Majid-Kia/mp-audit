@@ -23,6 +23,12 @@
           "description": "The payloadhash of each event, by its id. Empty when nothing was handed over.",
           "propertyNames": { "format": "uuid" },
           "additionalProperties": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        },
+        "settings": {
+          "type": "object",
+          "description": "What the producer runs with, by the place of each setting in the audit profile, such as retention.default.",
+          "maxProperties": 50,
+          "additionalProperties": { "type": "string" }
         }
       }
     }

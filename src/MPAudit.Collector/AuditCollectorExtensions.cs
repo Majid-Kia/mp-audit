@@ -37,6 +37,7 @@ public static class AuditCollectorExtensions
             provider.GetRequiredService<AuditStore>(), provider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping, provider.GetRequiredService<ILogger<AuditCollector>>()));
         wolverine.Services.AddSingleton<IHostedService, CollectorStartup>();
         wolverine.Services.AddSingleton<IHostedService>(provider => new AuditCompletenessCheck(options, provider.GetRequiredService<AuditStore>(), provider.GetRequiredService<IWolverineRuntime>(), provider.GetRequiredService<ILogger<AuditCompletenessCheck>>()));
+        wolverine.Services.AddSingleton<IHostedService>(provider => new AuditAlertSender(provider.GetRequiredService<AuditStore>(), provider.GetRequiredService<IServiceScopeFactory>(), options, provider.GetRequiredService<ILogger<AuditAlertSender>>()));
         if (options.Removal.Enabled) wolverine.Services.AddSingleton<IHostedService>(provider => new AuditRemoval(options, provider.GetRequiredService<ILogger<AuditRemoval>>()));
         return options;
     }
@@ -71,10 +72,10 @@ internal sealed class CollectorStartup(AuditCollector collector, AuditStore stor
         }
 
         int version;
-        bool mayChangeEvents;
+        bool mayChangeEvents, sealing;
         try
         {
-            (version, mayChangeEvents) = await store.InspectAsync(cancellationToken).ConfigureAwait(false);
+            (version, mayChangeEvents, sealing) = await store.InspectAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (NpgsqlException exception)
         {
@@ -86,6 +87,11 @@ internal sealed class CollectorStartup(AuditCollector collector, AuditStore stor
         if (version < AuditDatabase.CurrentVersion)
         {
             throw new InvalidOperationException($"The audit database has schema version {version} and this package needs {AuditDatabase.CurrentVersion}. Run AuditDatabase.MigrateAsync before the deployment, with the database user of the collector as collectorRole.");
+        }
+
+        if (collector.Options.RequireSealing && !sealing)
+        {
+            throw new InvalidOperationException("The audit profile says level 2 or 3, and the events of the audit log are not sealed: run AuditDatabase.MigrateAsync with the database user of the sealer as sealerRole, and add MPAudit.Integrity to a backend.");
         }
 
         if (mayChangeEvents)

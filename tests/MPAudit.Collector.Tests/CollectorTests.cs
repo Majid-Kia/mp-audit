@@ -314,7 +314,7 @@ public sealed class AuditDatabaseTests : CollectorTest
         await using var store = new AuditStore(Audit.CollectorConnection);
         var auditEvent = Audit.Event();
         Assert.Equal(StoreResult.Stored, await store.StoreAsync(new AcceptedEvent(Guid.Parse(auditEvent.Id), "tenant:t-1", auditEvent), JsonSerializer.SerializeToUtf8Bytes(auditEvent), default));
-        Assert.Equal((AuditDatabase.CurrentVersion, false), await store.InspectAsync(default));
+        Assert.Equal((AuditDatabase.CurrentVersion, false, false), await store.InspectAsync(default));
         foreach (var sql in new[]
         {
             "UPDATE mpaudit.events SET action = 'x'", "DELETE FROM mpaudit.events", "TRUNCATE mpaudit.events", "SELECT event FROM mpaudit.events", "DROP TABLE mpaudit.events",

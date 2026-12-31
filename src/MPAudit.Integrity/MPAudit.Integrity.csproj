@@ -3,6 +3,7 @@
     <Description>Seals the audit log of MP Audit: links the stored events into signed hash chains, and finds an event that was changed, added or taken away afterwards.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="MPAudit.Cli" />
     <InternalsVisibleTo Include="MPAudit.AspNetCore.Tests" />
     <InternalsVisibleTo Include="MPAudit.Integrity.Tests" />
   </ItemGroup>

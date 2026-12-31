@@ -5,6 +5,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../../src/MPAudit.AspNetCore/MPAudit.AspNetCore.csproj" />
+    <ProjectReference Include="../../src/MPAudit.Grpc/MPAudit.Grpc.csproj" />
     <ProjectReference Include="../../src/MPAudit.Cli/MPAudit.Cli.csproj" />
     <ProjectReference Include="../../src/MPAudit.Publishing/MPAudit.Publishing.csproj" />
     <ProjectReference Include="../../src/MPAudit.Collector.Kafka/MPAudit.Collector.Kafka.csproj" />

@@ -150,6 +150,31 @@ public sealed class AuditHolds : IAsyncDisposable
         return await FinishAsync(session, id, hold.Scope, hold.Version + 1, "audit.hold." + step, actor, cancellationToken).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Raises an alert for each hold in force whose review date has come, once for each date, with an event in the audit
+    /// log. The hold stays in force. Any number of replicas may call it.
+    /// </summary>
+    internal async Task<int> TellReviewsAsync(CancellationToken cancellationToken)
+    {
+        await using var session = await OpenAsync([], cancellationToken).ConfigureAwait(false);
+        List<(Guid Id, string Scope, int Version, DateOnly Date)> due = [];
+        await using (var command = session.Command("SELECT id, scope, version, review_date FROM mpaudit.take_due_reviews()"))
+        {
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) due.Add((reader.GetGuid(0), reader.GetString(1), reader.GetInt32(2), reader.GetFieldValue<DateOnly>(3)));
+        }
+
+        foreach (var (id, scope, version, date) in due)
+        {
+            await session.RunAsync("SELECT mpaudit.raise_alert($1, $2, $3)", cancellationToken, AuditAlertKinds.HoldReview, id.ToString(), $"The legal hold {id} of {scope} was to be reviewed on {date:yyyy-MM-dd}. It stays in force until somebody releases it.").ConfigureAwait(false);
+            await StoreEventAsync(session.Connection, session.Transaction, _options.Product, _options.RetentionClass, "audit.hold.review-due", id, scope, version, new("system", null, null, "review"),
+                new Dictionary<string, string> { ["reviewDate"] = date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) }, cancellationToken).ConfigureAwait(false);
+        }
+
+        await session.Transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return due.Count;
+    }
+
     /// <summary>One hold, or null when there is none in these scopes.</summary>
     public async Task<AuditHold?> FindAsync(string[] scopes, Guid id, CancellationToken cancellationToken)
     {
@@ -194,7 +219,7 @@ public sealed class AuditHolds : IAsyncDisposable
         await using (var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false))
         {
             var version = await AuditDatabase.InstalledVersionAsync(connection, cancellationToken).ConfigureAwait(false);
-            if (version < 3) throw new InvalidOperationException($"The audit database has schema version {version} and the legal holds need 3. Run AuditDatabase.MigrateAsync before the deployment, with their database user as holdRole.");
+            if (version < 9) throw new InvalidOperationException($"The audit database has schema version {version} and the legal holds need 9. Run AuditDatabase.MigrateAsync before the deployment, with their database user as holdRole.");
             await using var rights = new NpgsqlCommand("SELECT row_security_active('mpaudit.legal_holds') AND row_security_active('mpaudit.events')", connection);
             if (!(bool)(await rights.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!)
             {

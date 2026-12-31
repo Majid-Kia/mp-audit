@@ -15,8 +15,9 @@ can be searched.
 | `MPAudit.Collector.Kafka` | The same backend | Lets the collector receive from Kafka | First version |
 | `MPAudit.Collector.RabbitMQ` | The same backend | The same from RabbitMQ | First version |
 | `MPAudit.Identity.Keycloak` | The same backend | Also collects the events of Keycloak: sign-ins, failures, changes by administrators | First version |
-| `MPAudit.Integrity` | The same backend, or one of its own | Seals the events, and finds one that was changed, added or taken away | First version |
+| `MPAudit.Integrity` | The same backend, or one of its own | Seals the events, and finds one that was changed, added or taken away. Copies them to an archive and the seals to a ledger | First version |
 | `MPAudit.AspNetCore` | The same backend | Search, record history and export over REST | First version |
+| `MPAudit.Grpc` | The same backend | The same over gRPC | First version |
 | `MPAudit.Cli` | The pipeline of the product | The `mpaudit` command: the audit profile, the audit database, legal holds and verification | First version |
 | `MPAudit.Testing` | The tests of each service | Finds a field nobody decided on, a secret in a record, and a record the audit log would refuse | First version |
 
@@ -27,6 +28,7 @@ services.AddMPAuditPublishing<OrderingContext>(audit =>
 {
     audit.Product = "shop";
     audit.Producer = "ordering";
+    audit.Capture = capture; // The same action as in AddMPCoreAudit, so that the audit log can compare it with the profile.
 });
 
 // In the Wolverine configuration. Both routes must be durable. Without them and the listener the service does not start.
@@ -38,7 +40,15 @@ wolverine.ListenToKafkaTopic(AuditContract.ReceiptsDestination("shop")); // What
 // In OnModelCreating of the context, and then add a migration.
 modelBuilder.ApplyMPCoreAudit(AuditTableShape.Collected);
 modelBuilder.ApplyMPAuditPublishing();
+
+// At the end of that migration.
+migrationBuilder.ProtectMPAuditRecords();
 ```
+
+**With `ProtectMPAuditRecords` PostgreSQL refuses to change or delete an audit record that waits in the service.** Only the
+relay can mark it as sent, and delete it after its confirmation. It stops mistakes and careless repairs. It does not stop
+somebody who knows it, nor the owner of the table, so run the service with another database user than its migrations. Without
+it the service starts and logs a warning.
 
 The service must use MP Core business audit with `AuditCaptureOptions`. Wolverine's message store must be in the same
 database as the audit table. If a test of the product uses `AuditCoverage`, add
@@ -180,6 +190,7 @@ access:
   dimensions:                 # Optional.
     - name: city
       claim: city_ids
+      frequent: true          # Most searches ask for it, so it gets an index. See "Searching the log".
 historyPermission:            # Optional. Without it the role alone decides.
   mode: owner-callback
 retention:
@@ -202,12 +213,24 @@ identityEvents:               # Optional. The events of Keycloak.
   adapter: keycloak
   topics: [shop.identity.user.v1, shop.identity.admin.v1]
   retentionClass: standard
+adoption:                     # Optional. 1 collects, 2 also seals, 3 also has an archive and a ledger.
+  level: 2                    # A host that lacks a part of its level does not start.
 integrity:                    # Optional. For MPAudit.Integrity; the host adds it and gives it the key.
   batch: { maxEvents: 10000, maxAge: PT1M }
   verifyEvery: P1D
+failurePolicy:                # Optional.
+  failOpenAllowed:            # Whose changes are saved also when they cannot be recorded. No other entity may be.
+    - entity: OrderView
+      approvedBy: SEC-REVIEW-0001
+  alwaysClosed: [Order]
+  gapAlertPerHour: 10
+masking:                      # Optional.
+  words: [password, token, secret]
+targets:                      # Optional. When being late is a reason for an alert.
+  sealingDelay: PT7M
 producers:
   - name: ordering
-    entityTypes: [Order, OrderLine]
+    entityTypes: [Order, OrderLine, OrderView]
     historyEndpoint: https://ordering.internal/audit-permission
     localRecords:
       keepConfirmed: P7D      # A busy service.
@@ -244,16 +267,28 @@ mpaudit profile render audit-profile.yaml ordering > appsettings.mpaudit.json
 ```csharp
 builder.Configuration.AddJsonFile("appsettings.mpaudit.json");
 var settings = builder.Configuration.GetSection("MPAudit");
-services.AddMPAuditPublishing<OrderingContext>(audit => settings.GetSection("Publishing").Bind(audit));
-services.AddMPCoreAudit<OrderingContext>(AuditList.Declare, capture => settings.GetSection("Capture").Bind(capture));
+void Capture(AuditCaptureOptions capture) => settings.GetSection("Capture").Bind(capture);
+services.AddMPCoreAudit<OrderingContext>(AuditList.Declare, Capture);
+services.AddMPAuditPublishing<OrderingContext>(audit =>
+{
+    settings.GetSection("Publishing").Bind(audit);
+    audit.Capture = Capture;
+});
 ```
 
 - What code adds comes on top of the file. A reviewer who is to rely on the file must know that there is no such code.
 - The events about legal holds get the class with the longest period.
 - With `removal: on`, the collector also needs `collector.Removal.ConnectionString`.
 - Which fields are audited is not in the file. It is the audit list in the code of each service.
-- `adoption`, `failurePolicy`, `masking` and other parts of the design that are not built yet are refused, and so is a
-  name that is not known. A file never promises something that does not happen.
+- **`masking.words` does nothing by itself.** `render` writes them as `MaskedWords`, and each service must pass them to
+  `MaskByWholeWords` of MP Core in its audit list. The audit log does not notice when a service does not.
+- `delivery`, `capacity` and other parts of the design that are not built yet are refused, and so is a name that is not known.
+  A file never promises something that does not happen.
+
+**The audit log compares each service with the file.** The digests say what the service really uses: the default tenant, the
+default retention class, `localRecords`, and which entities are fail-open or must never be. A difference is an alert, the
+metric `mpaudit.collector.missing` with `kind=settings`, and `settingsDiffer` in `GET /v1/audit/completeness`. The events of
+the service are still stored. A service without `audit.Capture` is reported too, because the log cannot know a part of it.
 
 ## Noticing what is missing
 
@@ -307,6 +342,28 @@ What it cannot see:
 - The collector cannot read the events, so it compares the digests with the list of what it stored
   (`mpaudit.identities`). An event that somebody removes from `mpaudit.events` alone is noticed only when the log is sealed.
 
+## Alerts
+
+```csharp
+services.AddSingleton<IAuditAlertHandler, SendToTheOnCallChannel>(); // Yours: a mail, a chat message, a ticket.
+```
+
+| Kind | When |
+|---|---|
+| `quarantine` | The log refused messages of a service |
+| `capture-gap`, `many-capture-gaps` | A service saved a change it could not record; it did so more often in one hour than `GapAlertPerHour` (10) |
+| `missing-events`, `missing-digests`, `silent` | See "Noticing what is missing" |
+| `settings` | A service works with other settings than the audit profile |
+| `hold-review` | The review date of a legal hold has come. The audit log also gets an event for it |
+| `sealing-late`, `archive-late` | New events wait too long for their seal, or for their copy at level 3 |
+| `not-intact` | A stored event or a seal is not what was signed |
+
+- The same trouble raises one alert in an hour, with how often it happened so far.
+- An alert is stored first and passed on by one of the replicas. When your handler throws, the alert comes again after a
+  minute, and then ever later. So one may come twice. The log of the host names each failure. After a day it is given up.
+- Without a handler nobody is told: the alerts are then only in the table `mpaudit.alerts`, which keeps them for 90 days.
+- **What does not run raises no alert.** When the backend or the audit database is down, only your monitoring notices.
+
 ## Searching the log
 
 ```csharp
@@ -336,6 +393,8 @@ multi-tenant product, `AddMPCoreTenancyFromClaim`. For a single-tenant product s
 - `from` is included and `to` is not. A time without an offset is UTC.
 - A page of a large log is fast, and so is a search for a record, a person (`actor`) or a `traceId`. Another filter that finds
   almost nothing reads all events of the period, so give `from` and `to` with it. After 15 seconds the search ends with 504.
+- An access dimension with `frequent: true` in the audit profile gets an index, from
+  `mpaudit db migrate --profile audit-profile.yaml`. PostgreSQL builds it while the collector waits, so do it early or at night.
 - A filter that does not exist is refused. Ignoring it would return more than was asked for.
 - Tenants are separated twice: by the query, and by row-level security in PostgreSQL.
 - Every search, history and export is recorded before its data is returned, with the business audit of the host
@@ -364,6 +423,23 @@ Before the history of an order is shown, the audit log posts `{"entityType":"Ord
 - The token goes only to that address, over HTTPS, and no redirect is followed. Your service must accept its audience.
 - **A search and an export do not ask the owner.** Give a role that the owner is to limit only `AuditOperations.History`.
 - Answer for deleted records too, so keep what you need to decide it.
+
+### The same over gRPC
+
+```csharp
+builder.Services.AddGrpc().AddMPCoreFailureHandling().AddMPAudit(); // And AddMPAuditApi as above.
+app.MapMPAuditGrpc();
+```
+
+`Search`, `History` and `Export` of the service `mpaudit.v1.AuditLog` have the same roles, filters and limits as the REST
+API, and each read is recorded in the same way. The file `mpaudit/v1/audit_log.proto` is in the package, under `protos`, and
+so is a client for .NET.
+
+- An event is JSON text in `event_json`, exactly what the service sent, so that its hash can be checked.
+- An export is whole only when the call ends with the status OK.
+- A filter from a newer contract that this version does not know is refused.
+- A client in .NET takes answers up to 4 MB. For large events ask for fewer (`limit`) or raise `MaxReceiveMessageSize`.
+- The quarantine, the completeness and the legal holds are only in the REST API.
 
 ## Legal holds
 
@@ -394,7 +470,7 @@ api.AllowRole("auditor", AuditOperations.Search | AuditOperations.History | Audi
 - Whoever asks cannot approve. The API checks it, and so does the database. Service accounts can do neither.
 - A change or a release counts only after its approval. Until then the hold stays as it was.
 - Each step and its event in the audit log are stored together. The event names the hold, not its case or its reason.
-- A hold never ends by itself. On the review date it only appears under `reviewDue=true`.
+- A hold never ends by itself. On the review date it appears under `reviewDue=true`, and an alert and an event say so.
 - The removal of old events asks the holds first. If you remove partitions by hand, look at the holds before you do.
 
 ## Removing old events
@@ -473,6 +549,33 @@ On a Mac, one key in about 250 is refused as "not an EC key": the `openssl` of m
   verification knows that these events may be gone.
 - A verification reads everything, 30,000 events a second on a developer's computer, on one snapshot of the database. For a very
   large log run it less often (`VerifyInterval`).
+
+### An archive and a ledger on other servers
+
+Whoever administers the audit database and gets hold of the signing key can still rewrite the log. For products that must
+exclude that, level 3 of the audit profile adds two databases **on servers with other administrators**: the *ledger* keeps every
+signed checkpoint, and the *archive* a copy of every sealed event.
+
+```csharp
+integrity.Ledger = new PostgreSqlAuditLedger(auditLedger); // Or your own IAuditLedger.
+integrity.Archive = new AuditArchive(auditArchive, auditArchiveForReading);
+```
+
+```bash
+mpaudit ledger migrate --writer shop_audit_archiver --reader shop_audit_verifier    # MPAUDIT_LEDGER: the ledger.
+mpaudit archive migrate --archiver shop_audit_archiver --reader shop_audit_verifier --profile audit-profile.yaml   # MPAUDIT_DATABASE: the archive.
+mpaudit verify audit-signing.pub   # With MPAUDIT_LEDGER it also compares with the ledger. For the log and for the archive.
+```
+
+- Their administrators run the two `migrate` commands, not those of the audit database. That is the whole point of level 3.
+- New checkpoints are copied every 30 seconds (`CopyInterval`). What is not what was signed is not copied, and is an alert.
+- The user of the backend can only add to both. It cannot change anything, and the archive refuses to remove a month before
+  the period that its own administrators gave it.
+- **No month leaves the log before the archive has it**, from the first copy on. When you take the archive away, old events stay.
+  After its period a month leaves the archive too, except for what a legal hold covers.
+- While the archive or the ledger is away, the log goes on, and what is missing is copied later.
+- An archive that is added later first gets everything that is still in the log.
+- The search reads only the log, not the archive.
 
 ## Legal holds from the command line
 

@@ -70,7 +70,7 @@ public sealed class ContractTests
         Compare(schema.RootElement, written, "$");
         Assert.Equal(AuditContract.Schema, schema.RootElement.GetProperty("$id").GetString());
         using var digest = JsonDocument.Parse(AuditContract.OpenDigestSchema());
-        Compare(digest.RootElement, JsonSerializer.SerializeToElement(new AuditDigest { Id = "1", Source = "s", Time = default, Data = new(1, new Dictionary<string, string>()) }), "$");
+        Compare(digest.RootElement, JsonSerializer.SerializeToElement(new AuditDigest { Id = "1", Source = "s", Time = default, Data = new(1, new Dictionary<string, string>()) { Settings = new Dictionary<string, string>() } }), "$");
         using var receipt = JsonDocument.Parse(AuditContract.OpenReceiptSchema());
         Compare(receipt.RootElement, JsonSerializer.SerializeToElement(new AuditReceipt { Id = "1", Source = "s", Time = default, Data = new("p", [], [new(1, 2)], new Dictionary<Guid, IReadOnlyList<Guid>>()) }), "$");
         Assert.Equal((AuditContract.ReceiptSchema, AuditContract.ReceiptType), (receipt.RootElement.GetProperty("$id").GetString(), receipt.RootElement.GetProperty("properties").GetProperty("type").GetProperty("const").GetString()));

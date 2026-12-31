@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
+using System.Text.Json;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using MPAudit.Contracts;
@@ -24,7 +25,7 @@ internal sealed class AuditCompletenessCheck(AuditCollectorOptions options, Audi
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _meter.CreateObservableGauge("mpaudit.collector.missing", Observe, description: "What did not reach the audit log, by producer and kind: events, digests, or silent as 1.");
+        _meter.CreateObservableGauge("mpaudit.collector.missing", Observe, description: "What did not reach the audit log, by producer and kind: events, digests, silent as 1, or settings that are not what the profile says.");
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -50,7 +51,7 @@ internal sealed class AuditCompletenessCheck(AuditCollectorOptions options, Audi
 
     private IEnumerable<Measurement<long>> Observe() => _last.SelectMany(state => new[]
     {
-        Measure(state, "events", state.Events), Measure(state, "digests", state.Digests), Measure(state, "silent", state.Silent ? 1 : 0),
+        Measure(state, "events", state.Events), Measure(state, "digests", state.Digests), Measure(state, "silent", state.Silent ? 1 : 0), Measure(state, "settings", state.Differ.Length),
     });
 
     private static Measurement<long> Measure(State state, string kind, long value) => new(value, new KeyValuePair<string, object?>("producer", state.Producer), new KeyValuePair<string, object?>("kind", kind));
@@ -128,7 +129,8 @@ internal sealed class AuditCompletenessCheck(AuditCollectorOptions options, Audi
                             SELECT number, number AS through FROM mpaudit.digests d WHERE d.source = p.source AND d.number > p.received_through
                             UNION ALL SELECT number, through FROM mpaudit.missing_digests m WHERE m.source = p.source AND m.number > p.received_through) known)) run
                     WHERE lower(run) = p.received_through + 1), p.received_through),
-                last_digest_at = greatest(p.last_digest_at, (SELECT max(received_at) FROM mpaudit.digests d WHERE d.source = p.source))
+                last_digest_at = greatest(p.last_digest_at, (SELECT max(received_at) FROM mpaudit.digests d WHERE d.source = p.source)),
+                settings = coalesce((SELECT d.settings FROM mpaudit.digests d WHERE d.source = p.source AND d.settings IS NOT NULL AND d.received_at >= coalesce(p.last_digest_at, '-infinity') ORDER BY d.received_at DESC, d.number DESC LIMIT 1), p.settings)
             WHERE p.source = ANY ($1)
             """).ConfigureAwait(false);
 
@@ -160,7 +162,21 @@ internal sealed class AuditCompletenessCheck(AuditCollectorOptions options, Audi
             WHERE source = ANY ($1) AND (asked_at IS NULL OR now() >= asked_at + least(greatest(asked_at - noticed_at, $3), $2)) RETURNING source, number, through
             """, reader => new AuditDigestRange(reader.GetInt64(1), reader.GetInt64(2)), LongestWait, options.MissingAfter).ConfigureAwait(false);
 
+        foreach (var (source, settings) in (await ReadAsync("SELECT source, settings::text FROM mpaudit.producers WHERE source = ANY ($1) AND settings IS NOT NULL", reader => reader.GetString(1)).ConfigureAwait(false)).Select(row => (row.Key, row.Single())))
+        {
+            string[] differ = [.. Differences(options.ExpectedOf(ProducerOf(source)), JsonSerializer.Deserialize<Dictionary<string, string>>(settings)!)];
+            await RunAsync("UPDATE mpaudit.producers SET settings_differ = $3 WHERE source = ANY ($1) AND source = $2 AND settings_differ <> $3", source, differ).ConfigureAwait(false);
+        }
+
         var after = await StatesAsync().ConfigureAwait(false);
+        foreach (var (kind, producer, text) in before.Zip(after).SelectMany(pair => Troubles(pair.First, pair.Second))) await RunAsync("SELECT mpaudit.raise_alert($2, $3, $4) FROM (SELECT $1) sources", kind, producer, text).ConfigureAwait(false);
+        await RunAsync("""
+            WITH many AS (
+                SELECT a.subject, a.count FROM mpaudit.alerts a WHERE a.kind = 'capture-gap' AND a.hour = date_trunc('hour', now(), 'UTC') AND a.count > $2
+                    AND NOT EXISTS (SELECT FROM mpaudit.alerts m WHERE m.kind = 'many-capture-gaps' AND m.subject = a.subject AND m.hour = a.hour))
+            SELECT mpaudit.raise_alert('many-capture-gaps', subject, format('%s saved %s changes in one hour that it could not record.', subject, count)) FROM many, (SELECT $1) sources
+            """, (long)options.GapAlertPerHour).ConfigureAwait(false);
+        await RunAsync("DELETE FROM mpaudit.alerts USING (SELECT $1) sources WHERE raised_at < now() - interval '90 days'").ConfigureAwait(false);
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         _last = after;
         foreach (var (old, now) in before.Zip(after)) Tell(old, now);
@@ -194,11 +210,11 @@ internal sealed class AuditCompletenessCheck(AuditCollectorOptions options, Audi
         async Task<List<State>> StatesAsync()
         {
             List<State> states = [];
-            await using var command = new NpgsqlCommand("SELECT source, missing_events, missing_digests, silent FROM mpaudit.producers WHERE source = ANY ($1) ORDER BY source", connection, transaction) { Parameters = { new() { Value = _sources } } };
+            await using var command = new NpgsqlCommand("SELECT source, missing_events, missing_digests, silent, settings_differ FROM mpaudit.producers WHERE source = ANY ($1) ORDER BY source", connection, transaction) { Parameters = { new() { Value = _sources } } };
             await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                states.Add(new(ProducerOf(reader.GetString(0)), reader.GetInt64(1), reader.GetInt64(2), reader.GetBoolean(3)));
+                states.Add(new(ProducerOf(reader.GetString(0)), reader.GetInt64(1), reader.GetInt64(2), reader.GetBoolean(3), reader.GetFieldValue<string[]>(4)));
             }
 
             return states;
@@ -237,13 +253,31 @@ internal sealed class AuditCompletenessCheck(AuditCollectorOptions options, Audi
     /// <summary>Once for each change, and not in every round.</summary>
     private void Tell(State before, State after)
     {
-        if (after.Events > before.Events) logger.LogError("{Count} audit events of {Producer} did not reach the audit log. The service is asked to send them again. If that does not help, look in the quarantine.", after.Events, after.Producer);
-        if (after.Digests > before.Digests) logger.LogError("{Count} audit digests of {Producer} are missing, and with them perhaps events. The service is asked to send them again.", after.Digests, after.Producer);
-        if (after.Silent && !before.Silent) logger.LogError("{Producer} has told the audit log nothing for more than {Time}. Its relay may have stopped, or its messages do not arrive.", after.Producer, options.MissingAfter);
+        foreach (var (kind, _, text) in Troubles(before, after)) logger.LogError("{Text} ({Kind})", text, kind);
         if (before.IsTrouble && !after.IsTrouble) logger.LogInformation("Nothing of {Producer} is missing in the audit log any more.", after.Producer);
+        if (before.Differ.Length > 0 && after.Differ.Length == 0) logger.LogInformation("{Producer} runs with the settings of the audit profile again.", after.Producer);
     }
 
-    private sealed record State(string Producer, long Events, long Digests, bool Silent)
+    private IEnumerable<(string Kind, string Producer, string Text)> Troubles(State before, State after)
+    {
+        var name = after.Producer;
+        if (after.Events > before.Events) yield return (AuditAlertKinds.MissingEvents, name, $"{after.Events} audit events of {name} did not reach the audit log. The service is asked to send them again. If that does not help, look in the quarantine.");
+        if (after.Digests > before.Digests) yield return (AuditAlertKinds.MissingDigests, name, $"{after.Digests} audit digests of {name} are missing, and with them perhaps events. The service is asked to send them again.");
+        if (after.Silent && !before.Silent) yield return (AuditAlertKinds.Silent, name, $"{name} has told the audit log nothing for more than {options.MissingAfter}. Its relay may have stopped, or its messages do not arrive.");
+        if (after.Differ.Length > 0 && !after.Differ.SequenceEqual(before.Differ)) yield return (AuditAlertKinds.Settings, name, $"{name} does not run with the settings of the audit profile. {string.Join(" ", after.Differ)}");
+    }
+
+    /// <summary>One sentence for each setting that is not what the profile says. What the profile leaves out is not compared.</summary>
+    internal static IEnumerable<string> Differences(IReadOnlyDictionary<string, string> expected, IReadOnlyDictionary<string, string> found)
+    {
+        foreach (var (name, value) in expected.OrderBy(setting => setting.Key, StringComparer.Ordinal))
+        {
+            if (!found.TryGetValue(name, out var own)) yield return $"{name} is '{value}' in the profile, and the service does not say what it has.";
+            else if (own != value) yield return $"{name} is '{value}' in the profile and '{own}' in the service.";
+        }
+    }
+
+    private sealed record State(string Producer, long Events, long Digests, bool Silent, string[] Differ)
     {
         public bool IsTrouble => Events > 0 || Digests > 0 || Silent;
     }

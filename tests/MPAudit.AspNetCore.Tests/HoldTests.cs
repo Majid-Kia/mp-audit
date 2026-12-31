@@ -89,6 +89,28 @@ public sealed class HoldTests : SearchTest
     }
 
     [IntegrationFact]
+    public async Task A_hold_whose_review_date_has_come_is_told_once_and_stays()
+    {
+        await using var backend = await StartAsync(Audit);
+        var (due, other) = ((await AskAsync(backend, new { actor = "s-1" })).Hold, (await AskAsync(backend, new { actor = "s-2" })).Hold);
+        await OkAsync<AuditHold>(DecideAsync(backend, due, "approve"));
+        // The other is not in force.
+        await Audit.SqlAsync("UPDATE mpaudit.legal_holds SET review_date = (now() AT TIME ZONE 'UTC')::date");
+        var holds = backend.Holds;
+        Assert.Equal([0, 1], (await Task.WhenAll(holds.TellReviewsAsync(default), holds.TellReviewsAsync(default))).Order());
+        Assert.Equal(0, await holds.TellReviewsAsync(default));
+        Assert.Equal(1, await Audit.CountAsync($"mpaudit.alerts WHERE kind = 'hold-review' AND subject = '{due.Id}'"));
+        var told = (await backend.HistoryAsync($"producer=mp-audit&entityType=LegalHold&entityId={due.Id}")).Items[0].Event;
+        Assert.True(PayloadHash.IsValid(told));
+        Assert.Equal(("audit.hold.review-due", "system"), (told.Data.Action, told.Data.Actor.Kind));
+        Assert.Contains("\"active\"", (await backend.GetAsync($"legal-holds/{due.Id}", Viewer)).Body);
+        // Another date is another review.
+        await Audit.SqlAsync("UPDATE mpaudit.legal_holds SET review_date = review_date - 1");
+        Assert.Equal(1, await holds.TellReviewsAsync(default));
+        Assert.Equal(0, await Audit.CountAsync($"mpaudit.alerts WHERE subject = '{other.Id}'"));
+    }
+
+    [IntegrationFact]
     public async Task Nobody_decides_what_they_asked_for_and_nobody_approves_what_they_did_not_read()
     {
         await using var backend = await StartAsync(Audit);

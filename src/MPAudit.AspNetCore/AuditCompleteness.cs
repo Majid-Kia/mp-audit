@@ -26,7 +26,11 @@ public sealed record AuditProducerCompleteness(
     [property: JsonPropertyName("silent")] bool Silent,
     [property: JsonPropertyName("missingEvents")] long MissingEvents,
     [property: JsonPropertyName("missingDigests")] long MissingDigests,
-    [property: JsonPropertyName("missing")] IReadOnlyList<AuditMissingDigest> Missing);
+    [property: JsonPropertyName("missing")] IReadOnlyList<AuditMissingDigest> Missing)
+{
+    /// <summary>One sentence for each setting of the service that is not what the audit profile says. It does not make the log incomplete.</summary>
+    [JsonPropertyName("settingsDiffer")] public IReadOnlyList<string> SettingsDiffer { get; init; } = [];
+}
 
 /// <summary>A digest from which something is missing. Give its number to <c>IAuditResend</c> in the service.</summary>
 /// <param name="Digest">Its number.</param>

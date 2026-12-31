@@ -177,6 +177,9 @@ public sealed class CompletenessTests : CollectorTest
     public async Task A_database_that_already_misses_digests_is_brought_up_to_date()
     {
         await Audit.SqlAsync("""
+            DROP TRIGGER archived ON mpaudit.removals;
+            DROP TABLE mpaudit.archiving, mpaudit.archive_periods;
+            DROP FUNCTION mpaudit.start_archiving, mpaudit.is_archived, mpaudit.require_archived, mpaudit.is_archive, mpaudit.archive_removal;
             ALTER TABLE mpaudit.missing_digests DROP COLUMN through;
             DELETE FROM mpaudit.schema_versions WHERE version >= 6;
             DROP POLICY verifier ON mpaudit.events;
@@ -188,6 +191,13 @@ public sealed class CompletenessTests : CollectorTest
             DROP INDEX mpaudit.identities_time;
             DROP FUNCTION mpaudit.close_months, mpaudit.keeping_holds, mpaudit.record_hold_check, mpaudit.authorize_removal, mpaudit.remove_month, mpaudit.forget_identities;
             INSERT INTO mpaudit.missing_digests (source, number) VALUES ('mp://p/orders', 4), ('mp://p/orders', 9);
+            ALTER TABLE mpaudit.digests DROP COLUMN settings;
+            ALTER TABLE mpaudit.producers DROP COLUMN settings, DROP COLUMN settings_differ;
+            ALTER TABLE mpaudit.legal_holds DROP COLUMN review_told;
+            DROP TABLE mpaudit.alerts;
+            DROP TRIGGER tell ON mpaudit.quarantine;
+            DROP TRIGGER tell_gap ON mpaudit.events;
+            DROP FUNCTION mpaudit.raise_alert, mpaudit.tell_quarantine, mpaudit.tell_gap, mpaudit.take_due_reviews;
             """);
         Assert.Equal(AuditDatabase.CurrentVersion - 5, await AuditDatabase.MigrateAsync(Audit.Admin, Audit.Role, Audit.ReaderRole, Audit.HoldRole));
         Assert.Equal(2, await Audit.CountAsync("mpaudit.missing_digests WHERE through = number"));

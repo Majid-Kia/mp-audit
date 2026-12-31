@@ -58,6 +58,31 @@ public sealed class AuditPublishingOptions
     /// </summary>
     public TimeSpan WarnAfter { get; set; } = TimeSpan.FromMinutes(10);
 
+    /// <summary>
+    /// The same action as in <c>AddMPCoreAudit</c>. With it this service also tells the audit log its default tenant, its
+    /// default retention class and which entities must never be fail-open, and the audit log compares them with the
+    /// audit profile. Without it the audit log says that it does not know them.
+    /// </summary>
+    public Action<AuditCaptureOptions>? Capture { get; set; }
+
+    /// <summary>What the digests say about this service.</summary>
+    internal Dictionary<string, string> Settings(AuditPolicy policy)
+    {
+        Dictionary<string, string> settings = new()
+        {
+            [AuditSettings.KeepConfirmed] = AuditSettings.Text(KeepConfirmed), [AuditSettings.MaxBacklogBytes] = AuditSettings.Text(MaxBacklogBytes),
+            // From the audit list itself. MP Core has checked it against the approved ones.
+            [AuditSettings.FailOpenAllowed] = AuditSettings.Text(policy.Entities.Values.Where(entity => !entity.Required).Select(entity => entity.EntityType.Name)),
+        };
+        if (Capture is null) return settings;
+        var capture = new AuditCaptureOptions();
+        Capture(capture);
+        settings[AuditSettings.DefaultTenant] = capture.DefaultTenantId ?? "";
+        settings[AuditSettings.DefaultRetentionClass] = capture.DefaultRetentionClass ?? "";
+        settings[AuditSettings.AlwaysClosed] = AuditSettings.Text(capture.AlwaysClosed);
+        return settings;
+    }
+
     internal TimeSpan MeasureInterval { get; set; } = TimeSpan.FromSeconds(10);
 
     /// <summary>

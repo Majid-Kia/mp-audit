@@ -6,6 +6,7 @@ using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -17,6 +18,7 @@ using MPAudit.Collector;
 using MPAudit.Collector.Kafka;
 using MPAudit.Collector.Tests;
 using MPAudit.Contracts;
+using MPAudit.Grpc;
 using MPAudit.Publishing;
 using MPAudit.Tests;
 using MPCore.Audit.EntityFrameworkCore;
@@ -24,6 +26,7 @@ using MPCore.Messaging.Wolverine;
 using MPCore.Messaging.Wolverine.Kafka;
 using MPCore.Persistence.EntityFrameworkCore.PostgreSql;
 using MPCore.Security.AspNetCore;
+using MPCore.Transport.Grpc;
 using Wolverine;
 using Wolverine.Kafka;
 
@@ -46,7 +49,12 @@ public sealed class Backend : IAsyncDisposable
 
     private Backend(WebApplication application) => _application = application;
 
-    public Uri Address => new(_application.Urls.Single());
+    internal AuditHolds Holds => _application.Services.GetRequiredService<AuditHolds>();
+
+    public Uri Address => new(_application.Urls.First());
+
+    /// <summary>Where it answers gRPC: HTTP/2 without TLS needs a port of its own.</summary>
+    public Uri GrpcAddress => new(_application.Urls.Last());
 
     /// <param name="audit">The product and its audit database.</param>
     /// <param name="configure">Changes the options of the search.</param>
@@ -59,7 +67,12 @@ public sealed class Backend : IAsyncDisposable
     {
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders().AddProvider(audit.LogProvider);
-        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.WebHost.ConfigureKestrel(kestrel =>
+        {
+            kestrel.Listen(IPAddress.Loopback, 0, listener => listener.Protocols = HttpProtocols.Http1);
+            kestrel.Listen(IPAddress.Loopback, 0, listener => listener.Protocols = HttpProtocols.Http2);
+        });
+        builder.Services.AddGrpc().AddMPCoreFailureHandling().AddMPAudit();
         builder.Services.AddSingleton(TimeProvider.System);
         builder.Services.AddMPCoreBearerAuthentication(bearer =>
         {
@@ -144,6 +157,7 @@ public sealed class Backend : IAsyncDisposable
             application.UseAuthentication();
             application.UseAuthorization();
             application.MapMPAudit();
+            application.MapMPAuditGrpc();
             await application.StartAsync();
             return backend;
         }

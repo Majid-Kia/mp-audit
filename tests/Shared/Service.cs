@@ -108,6 +108,7 @@ public sealed class Service : IAsyncDisposable
         await RunAsync(Postgres!, $"CREATE DATABASE {service.Name.Replace('-', '_')}");
         await using var context = new OrdersContext(new DbContextOptionsBuilder<OrdersContext>().UseNpgsql(service.Connection).Options, TimeProvider.System);
         await service.SqlAsync(context.Database.GenerateCreateScript());
+        await service.SqlAsync(AuditProtection.Sql);
         return service;
     }
 
@@ -142,7 +143,8 @@ public sealed class Service : IAsyncDisposable
                 services.AddSingleton<ICurrentActorAccessor, Actor>();
                 services.AddMPCoreWolverineDbContext<OrdersContext>((provider, options) => options.UseNpgsql(Connection).UseMPCoreAudit(provider));
                 static void Policy(AuditPolicy policy) => policy.Entity<Order>("Orders").Include(o => o.Status);
-                if (collected) services.AddMPCoreAudit<OrdersContext>(Policy, capture => { capture.DefaultTenantId = "only"; capture.DefaultRetentionClass = "standard"; });
+                static void Capture(AuditCaptureOptions capture) => (capture.DefaultTenantId, capture.DefaultRetentionClass) = ("only", "standard");
+                if (collected) services.AddMPCoreAudit<OrdersContext>(Policy, Capture);
                 else services.AddMPCoreAudit<OrdersContext>(Policy);
                 if (relay)
                 {
@@ -152,6 +154,7 @@ public sealed class Service : IAsyncDisposable
                         audit.BatchSize = 20;
                         audit.PollInterval = audit.RetryDelay = TimeSpan.FromMilliseconds(100);
                         audit.DigestInterval = DigestInterval;
+                        audit.Capture = Capture;
                         Configure?.Invoke(audit);
                     });
                 }

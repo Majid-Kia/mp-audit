@@ -7,6 +7,7 @@ namespace MPAudit.Collector;
 public sealed class AuditCollectorOptions
 {
     private readonly Dictionary<string, AuditProducer> _producers = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, IReadOnlyDictionary<string, string>> _expected = new(StringComparer.Ordinal);
 
     /// <summary>The product key, the same as in the services of the product. Required.</summary>
     public string Product { get; set; } = "";
@@ -38,6 +39,18 @@ public sealed class AuditCollectorOptions
     /// <summary>How often the collector looks for what is missing.</summary>
     public TimeSpan CheckInterval { get; set; } = TimeSpan.FromMinutes(1);
 
+    /// <summary>How many changes one service may save in an hour without recording them before another alert is raised. The first one always raises one.</summary>
+    public int GapAlertPerHour { get; set; } = 10;
+
+    /// <summary>Whether the events must be sealed: from level 2 of the audit profile on. The host then does not start while they are not.</summary>
+    public bool RequireSealing { get; set; }
+
+    /// <summary>How often the collector looks for alerts to pass on to every <see cref="IAuditAlertHandler"/>.</summary>
+    public TimeSpan AlertInterval { get; set; } = TimeSpan.FromSeconds(5);
+
+    /// <summary>What the profile says a producer runs with. Empty for one that code has added.</summary>
+    internal IReadOnlyDictionary<string, string> ExpectedOf(string producer) => _expected.GetValueOrDefault(producer) ?? new Dictionary<string, string>();
+
     /// <summary>Whether and when old events leave the audit log. Off by default.</summary>
     public AuditRemovalOptions Removal { get; } = new();
 
@@ -66,7 +79,13 @@ public sealed class AuditCollectorOptions
             IdentityEvents.RetentionClass = identity.RetentionClass ?? retention.Default;
         }
 
-        foreach (var producer in profile.Content.Producers) AddProducer(producer.Name, producer.EntityTypes, producer.Scopes.Contains("platform"));
+        (GapAlertPerHour, RequireSealing) = (profile.Content.FailurePolicy.GapAlertPerHour, profile.Content.Level >= 2);
+        foreach (var producer in profile.Content.Producers)
+        {
+            AddProducer(producer.Name, producer.EntityTypes, producer.Scopes.Contains("platform"));
+            _expected[producer.Name] = profile.ExpectedOf(producer);
+        }
+
         return this;
     }
 
@@ -101,6 +120,8 @@ public sealed class AuditCollectorOptions
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(RetryDelay, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(MissingAfter, TimeSpan.Zero);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(CheckInterval, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(AlertInterval, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThan(GapAlertPerHour, 1);
         if (SingleTenantId is { Length: 0 }) throw new ArgumentException("SingleTenantId is empty. Leave it null to accept any tenant.");
         if (_producers.Count == 0) throw new InvalidOperationException("The audit collector has no producer: call AddProducer for each service.");
         if (RetentionClasses.Count == 0) throw new InvalidOperationException("The audit collector has no retention class.");

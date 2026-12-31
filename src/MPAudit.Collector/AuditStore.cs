@@ -83,10 +83,11 @@ internal sealed class AuditStore(string connectionString) : IAsyncDisposable
     /// <summary>Keeps a digest until the check has found everything it names. The same digest again adds nothing.</summary>
     public async Task StoreAsync(AcceptedDigest digest, CancellationToken cancellationToken)
     {
-        await using var command = _source.CreateCommand("INSERT INTO mpaudit.digests (source, id, number, sent_at, event_ids, payload_hashes) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (source, id) DO UPDATE SET confirmed = false");
+        await using var command = _source.CreateCommand("INSERT INTO mpaudit.digests (source, id, number, sent_at, event_ids, payload_hashes, settings) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (source, id) DO UPDATE SET confirmed = false");
         command.Parameters.AddRange(new NpgsqlParameter[]
         {
             Text(digest.Source), new() { Value = digest.Id }, new() { Value = digest.Number }, new() { Value = digest.SentAt.ToUniversalTime() }, new() { Value = digest.EventIds }, new() { Value = digest.Hashes },
+            new() { Value = digest.Settings is null ? DBNull.Value : System.Text.Json.JsonSerializer.Serialize(digest.Settings), NpgsqlDbType = NpgsqlDbType.Jsonb },
         });
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
@@ -122,14 +123,17 @@ internal sealed class AuditStore(string connectionString) : IAsyncDisposable
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>The installed schema version, and whether this database user could change or remove a stored event.</summary>
-    public async Task<(int Version, bool MayChangeEvents)> InspectAsync(CancellationToken cancellationToken)
+    /// <summary>The installed schema version, whether this database user could change or remove a stored event, and whether events are sealed.</summary>
+    public async Task<(int Version, bool MayChangeEvents, bool IsSealing)> InspectAsync(CancellationToken cancellationToken)
     {
         await using var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var version = await AuditDatabase.InstalledVersionAsync(connection, cancellationToken).ConfigureAwait(false);
-        if (version == 0) return (0, false);
+        if (version == 0) return (0, false, false);
         await using var rights = new NpgsqlCommand("SELECT has_table_privilege('mpaudit.events', 'UPDATE') OR has_table_privilege('mpaudit.events', 'DELETE') OR coalesce(has_function_privilege(to_regprocedure('mpaudit.remove_month(text, date, interval)'), 'EXECUTE'), false)", connection);
-        return (version, (bool)(await rights.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!);
+        var mayChange = (bool)(await rights.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+        if (version < AuditDatabase.CurrentVersion) return (version, mayChange, false);
+        await using var seals = new NpgsqlCommand("SELECT mpaudit.is_sealing()", connection);
+        return (version, mayChange, (bool)(await seals.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!);
     }
 
     public ValueTask DisposeAsync() => _source.DisposeAsync();

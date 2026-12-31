@@ -37,6 +37,13 @@ internal sealed class AuditSealer(AuditIntegrityOptions options, ILogger<AuditSe
         return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false) as TimeSpan?;
     }
 
+    /// <summary>Tells somebody that a verification found problems.</summary>
+    public async Task RaiseAsync(string subject, string text, CancellationToken cancellationToken)
+    {
+        await using var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+        await AuditCopier.RaiseAsync(connection, AuditAlertKinds.NotIntact, subject, text, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>Notes that a verification finished.</summary>
     public async Task NoteAsync(AuditVerification result, CancellationToken cancellationToken)
     {
@@ -60,7 +67,11 @@ internal sealed class AuditSealer(AuditIntegrityOptions options, ILogger<AuditSe
         var (lastNumber, lastHash) = await LastAsync(connection, transaction, cancellationToken).ConfigureAwait(false);
         if (_last is { } known && (lastNumber < known.Number || (lastNumber == known.Number && lastHash != known.Hash)))
         {
-            logger.LogError("The checkpoints of the audit log ended with number {Known} and now end with {Number}. Unless a backup was restored, somebody took them away.", known.Number, lastNumber);
+            var problem = $"The checkpoints of the audit log ended with number {known.Number} and now end with {lastNumber}. Unless a backup was restored, somebody took them away.";
+            logger.LogError("{Problem}", problem);
+            // Not in this transaction, which may still fail.
+            await using var alert = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
+            await AuditCopier.RaiseAsync(alert, AuditAlertKinds.NotIntact, options.Product, problem, cancellationToken).ConfigureAwait(false);
         }
 
         _last = lastHash is null ? null : (lastNumber, lastHash);

@@ -33,4 +33,8 @@ public sealed record AuditDigest
 /// <param name="Events">The <see cref="AuditEvent.Hash"/> of each event, by its <see cref="AuditEvent.Id"/>.</param>
 public sealed record AuditDigestData(
     [property: JsonPropertyName("number"), JsonRequired] long Number,
-    [property: JsonPropertyName("events"), JsonRequired] IReadOnlyDictionary<string, string> Events);
+    [property: JsonPropertyName("events"), JsonRequired] IReadOnlyDictionary<string, string> Events)
+{
+    /// <summary>What the producer runs with at the moment of sending, by the names of <see cref="AuditSettings"/>.</summary>
+    [JsonPropertyName("settings"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyDictionary<string, string>? Settings { get; init; }
+}

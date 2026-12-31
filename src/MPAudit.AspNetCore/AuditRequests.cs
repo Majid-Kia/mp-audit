@@ -22,12 +22,12 @@ internal sealed record AuditFilter(DateTimeOffset? From, DateTimeOffset? To, IRe
 /// <summary>A request that cannot be answered as it was asked.</summary>
 internal sealed class InvalidAuditRequestException(string parameter, string rule, string code = "INVALID_QUERY") : Exception($"{parameter}: {rule}")
 {
-    public Result ToResult()
+    public FailureDescriptor ToFailure()
     {
         var path = JsonNamingPolicy.SnakeCaseLower.ConvertName(Parameter);
         var message = new FailureMessageDescriptor("mpaudit." + code.ToLowerInvariant());
-        return Result.FromFailure(new FailureDescriptor(new ErrorIdentity("mpaudit", code), ErrorCategory.Validation, message,
-            details: [new ValidationFailureDetail([new FieldViolation(Regex.IsMatch(path, "^[a-z][a-z0-9_]{0,99}$") ? path : code == InvalidBodyCode ? "body" : "query", rule, message)])]));
+        return new FailureDescriptor(new ErrorIdentity("mpaudit", code), ErrorCategory.Validation, message,
+            details: [new ValidationFailureDetail([new FieldViolation(Regex.IsMatch(path, "^[a-z][a-z0-9_]{0,99}$") ? path : code == InvalidBodyCode ? "body" : "query", rule, message)])]);
     }
 
     public string Parameter { get; } = parameter;
@@ -53,9 +53,14 @@ internal static class AuditRequests
         {
             if (!known.Contains(name)) throw new InvalidAuditRequestException(name, "UNKNOWN_PARAMETER");
             if (values.Count != 1) throw new InvalidAuditRequestException(name, "REPEATED_PARAMETER");
-            if (string.IsNullOrEmpty(values[0])) throw new InvalidAuditRequestException(name, "EMPTY_VALUE");
-            if (values[0]!.Length > MaxValueLength || values[0]!.Contains('\0', StringComparison.Ordinal)) throw new InvalidAuditRequestException(name, "INVALID_VALUE");
+            RequireValue(name, values[0]);
         }
+    }
+
+    public static void RequireValue(string name, string? value)
+    {
+        if (string.IsNullOrEmpty(value)) throw new InvalidAuditRequestException(name, "EMPTY_VALUE");
+        if (value.Length > MaxValueLength || value.Contains('\0', StringComparison.Ordinal)) throw new InvalidAuditRequestException(name, "INVALID_VALUE");
     }
 
     public static AuditFilter Check(FilterParameters p)

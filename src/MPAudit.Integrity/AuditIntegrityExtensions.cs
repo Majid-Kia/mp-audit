@@ -23,12 +23,13 @@ public static class AuditIntegrityExtensions
         configure(options);
         options.Validate();
         return services.AddSingleton<IHostedService>(provider => new AuditIntegrityJob(options,
-            new AuditSealer(options, provider.GetRequiredService<ILogger<AuditSealer>>(), provider.GetService<TimeProvider>() ?? TimeProvider.System), provider.GetRequiredService<ILogger<AuditIntegrityJob>>()));
+            new AuditSealer(options, provider.GetRequiredService<ILogger<AuditSealer>>(), provider.GetService<TimeProvider>() ?? TimeProvider.System),
+            new AuditCopier(options, provider.GetRequiredService<ILogger<AuditCopier>>()), provider.GetRequiredService<ILogger<AuditIntegrityJob>>()));
     }
 }
 
-/// <summary>Seals and verifies, each at its own pace: a verification of a large log takes long, and new events do not wait for it.</summary>
-internal sealed class AuditIntegrityJob(AuditIntegrityOptions options, AuditSealer sealer, ILogger<AuditIntegrityJob> logger) : BackgroundService
+/// <summary>Seals, copies and verifies, each at its own pace: a verification of a large log takes long, and new events do not wait for it.</summary>
+internal sealed class AuditIntegrityJob(AuditIntegrityOptions options, AuditSealer sealer, AuditCopier copier, ILogger<AuditIntegrityJob> logger) : BackgroundService
 {
     private static readonly Meter Meter = new("MPAudit.Integrity");
     private static readonly Counter<long> Failures = Meter.CreateCounter<long>("mpaudit.integrity.failures", description: "Rounds of the sealing and verifications that stopped with an error, by job. Events wait unsealed until a round succeeds.");
@@ -59,6 +60,9 @@ internal sealed class AuditIntegrityJob(AuditIntegrityOptions options, AuditSeal
             {
             }
         }, stoppingToken),
+        options.Ledger is null && options.Archive is null ? Task.CompletedTask : RepeatAsync("copy", options.CopyInterval, () => copier.CopyAsync(stoppingToken), stoppingToken),
+        // By itself, because it is there for when the others fail.
+        RepeatAsync("watch", TimeSpan.FromTicks(Math.Min(Math.Min(options.LongestWait.Ticks, options.ArchiveDelay.Ticks), TimeSpan.FromMinutes(1).Ticks)), () => copier.WatchAsync(stoppingToken), stoppingToken),
         // Looks often whether it is time, because another replica may have done it, or have stopped in the middle.
         RepeatAsync("verify", TimeSpan.FromTicks(Math.Min(options.VerifyInterval.Ticks, TimeSpan.FromMinutes(5).Ticks)), () => VerifyAsync(stoppingToken), stoppingToken));
 
@@ -73,7 +77,7 @@ internal sealed class AuditIntegrityJob(AuditIntegrityOptions options, AuditSeal
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
             {
                 Failures.Add(1, new KeyValuePair<string, object?>("job", job));
-                logger.LogError(exception, "The audit log could not be {Job}. It is tried again.", job == "seal" ? "sealed" : "verified");
+                logger.LogError(exception, "The audit log could not be {Job}. It is tried again.", job switch { "seal" => "sealed", "copy" => "copied to the ledger and the archive", "watch" => "watched", _ => "verified" });
             }
             catch (OperationCanceledException)
             {
@@ -108,25 +112,57 @@ internal sealed class AuditIntegrityJob(AuditIntegrityOptions options, AuditSeal
 
     private async Task VerifyNowAsync(CancellationToken cancellationToken)
     {
-        var result = await AuditVerifier.VerifyAsync(options.ReaderConnectionString, options.PublicKeys, cancellationToken: cancellationToken).ConfigureAwait(false);
-        if (result.Product is { } product && product != options.Product) result = result with { ProblemCount = result.ProblemCount + 1, Problems = [$"The audit log is sealed for the product {product}, and this is {options.Product}.", .. result.Problems] };
-        Verified.Add(1, new KeyValuePair<string, object?>("result", result.ProblemCount == 0 ? "intact" : "problems"));
-        if (result.ProblemCount == 0)
+        // Read first: the log has whatever the ledger had before.
+        var last = options.Ledger is null ? null : await options.Ledger.LastAsync(cancellationToken).ConfigureAwait(false);
+        var result = await VerifyAsync(options.ReaderConnectionString, "audit log", options.Product, last, cancellationToken).ConfigureAwait(false);
+        if (options.Archive is { } archive)
         {
-            logger.LogInformation("The audit log is intact: {Events} sealed events, {Waiting} not sealed yet, last checkpoint {Checkpoint}.", result.Events, result.Waiting, result.LastCheckpoint);
-        }
-        else
-        {
-            Problems.Add(result.ProblemCount);
-            logger.LogError("The audit log is not what was sealed. Problems: {Count}. {Problems}", result.ProblemCount, string.Join(" ", result.Problems.Take(10)));
+            try
+            {
+                var (through, complete) = await copier.ArchivedAsync(cancellationToken).ConfigureAwait(false);
+                if (through > 0 && complete)
+                {
+                    var found = options.Ledger is null ? null : await options.Ledger.FindAsync(through, cancellationToken).ConfigureAwait(false);
+                    await VerifyAsync(archive.ReaderConnectionString, "archive of the audit log", options.Product + " archive", found, cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    logger.LogInformation("The archive is not verified yet: it still gets the events from before it.");
+                }
+            }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                Failures.Add(1, new KeyValuePair<string, object?>("job", "verify"));
+                logger.LogError(exception, "The archive of the audit log could not be verified. It is tried again with the next verification.");
+            }
         }
 
         await sealer.NoteAsync(result, cancellationToken).ConfigureAwait(false);
     }
 
+    private async Task<AuditVerification> VerifyAsync(string readerConnectionString, string what, string subject, AuditLedgerEntry? expected, CancellationToken cancellationToken)
+    {
+        var result = await AuditVerifier.VerifyAsync(readerConnectionString, options.PublicKeys, expected is null ? null : $"{expected.Number}:{expected.Hash}", cancellationToken).ConfigureAwait(false);
+        if (result.Product is { } product && product != options.Product) result = result with { ProblemCount = result.ProblemCount + 1, Problems = [$"The {what} is sealed for the product {product}, and this is {options.Product}.", .. result.Problems] };
+        Verified.Add(1, new KeyValuePair<string, object?>("result", result.ProblemCount == 0 ? "intact" : "problems"));
+        if (result.ProblemCount == 0)
+        {
+            logger.LogInformation("The {What} is intact: {Events} sealed events, {Waiting} not sealed yet, last checkpoint {Checkpoint}.", what, result.Events, result.Waiting, result.LastCheckpoint);
+        }
+        else
+        {
+            Problems.Add(result.ProblemCount);
+            logger.LogError("The {What} is not what was sealed. Problems: {Count}. {Problems}", what, result.ProblemCount, string.Join(" ", result.Problems.Take(10)));
+            await sealer.RaiseAsync(subject, $"The {what} is not what was sealed. Problems: {result.ProblemCount}. The log of the host names them, and so does mpaudit verify.", cancellationToken).ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
     public override void Dispose()
     {
         sealer.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        copier.DisposeAsync().AsTask().GetAwaiter().GetResult();
         base.Dispose();
     }
 }
