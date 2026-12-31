@@ -6,6 +6,13 @@ namespace MPAudit.Collector;
 
 internal enum StoreResult { Stored, Repeated, Conflict }
 
+/// <summary>SQLSTATEs of the functions in the audit database.</summary>
+internal static class AuditStates
+{
+    /// <summary>The month of the event was removed. In class 22, so that an older collector puts the event into the quarantine too.</summary>
+    public const string MonthRemoved = "22MP1";
+}
+
 /// <summary>
 /// Writes to the audit database on connections and transactions of its own. The host's context and unit of work are
 /// never touched (HLD 5.4).
@@ -96,13 +103,32 @@ internal sealed class AuditStore(string connectionString) : IAsyncDisposable
         await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    /// <summary>The installed schema version, and whether this database user could change a stored event.</summary>
+    /// <summary>
+    /// Keeps an event of a month that was removed. Its identity is registered too: the service did send it and nothing it
+    /// could send again would help, so it does not count as missing.
+    /// </summary>
+    public async Task QuarantineAsync(ReceivedAuditMessage message, AcceptedEvent late, CancellationToken cancellationToken)
+    {
+        await using var command = _source.CreateCommand("""
+            WITH known AS (INSERT INTO mpaudit.identities (source, event_id, payload_hash, retention_class, event_time) VALUES ($5, $6, $7, $8, $9) ON CONFLICT DO NOTHING)
+            INSERT INTO mpaudit.quarantine (destination, reason, detail, body) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING
+            """);
+        var data = late.Event.Data;
+        command.Parameters.AddRange(new NpgsqlParameter[]
+        {
+            Text(message.Destination), Text(QuarantineReasons.MonthRemoved), Text(data.RetentionClass), new() { Value = message.Body },
+            Text(late.Event.Source), new() { Value = late.Id }, Text(late.Event.Hash), Text(data.RetentionClass), new() { Value = late.Event.Time.ToUniversalTime() },
+        });
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The installed schema version, and whether this database user could change or remove a stored event.</summary>
     public async Task<(int Version, bool MayChangeEvents)> InspectAsync(CancellationToken cancellationToken)
     {
         await using var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         var version = await AuditDatabase.InstalledVersionAsync(connection, cancellationToken).ConfigureAwait(false);
         if (version == 0) return (0, false);
-        await using var rights = new NpgsqlCommand("SELECT has_table_privilege('mpaudit.events', 'UPDATE') OR has_table_privilege('mpaudit.events', 'DELETE')", connection);
+        await using var rights = new NpgsqlCommand("SELECT has_table_privilege('mpaudit.events', 'UPDATE') OR has_table_privilege('mpaudit.events', 'DELETE') OR coalesce(has_function_privilege(to_regprocedure('mpaudit.remove_month(text, date, interval)'), 'EXECUTE'), false)", connection);
         return (version, (bool)(await rights.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!);
     }
 

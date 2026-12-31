@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/MPAudit.AspNetCore/MPAudit.AspNetCore.csproj" />
+    <Project Path="src/MPAudit.Cli/MPAudit.Cli.csproj" />
     <Project Path="src/MPAudit.Collector.Kafka/MPAudit.Collector.Kafka.csproj" />
     <Project Path="src/MPAudit.Collector/MPAudit.Collector.csproj" />
     <Project Path="src/MPAudit.Contracts/MPAudit.Contracts.csproj" />

@@ -24,6 +24,8 @@ public static class QuarantineReasons
     public const string InvalidTime = "invalid-time";
     /// <summary>Another event was accepted under the same identity.</summary>
     public const string IdentityConflict = "identity-conflict";
+    /// <summary>It came so late that the events of its month and retention class were removed already.</summary>
+    public const string MonthRemoved = "month-removed";
     /// <summary>PostgreSQL refused a value in it.</summary>
     public const string RefusedByDatabase = "refused-by-database";
 }

@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>The mpaudit command: checks the audit profile of a product, and writes the settings of each of its services.</Description>
+    <OutputType>Exe</OutputType>
+    <PackAsTool>true</PackAsTool>
+    <ToolCommandName>mpaudit</ToolCommandName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MPAudit.Collector/MPAudit.Collector.csproj" />
+  </ItemGroup>
+</Project>

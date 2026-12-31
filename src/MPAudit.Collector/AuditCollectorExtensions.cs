@@ -37,6 +37,7 @@ public static class AuditCollectorExtensions
             provider.GetRequiredService<AuditStore>(), provider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping, provider.GetRequiredService<ILogger<AuditCollector>>()));
         wolverine.Services.AddSingleton<IHostedService, CollectorStartup>();
         wolverine.Services.AddSingleton<IHostedService>(provider => new AuditCompletenessCheck(options, provider.GetRequiredService<AuditStore>(), provider.GetRequiredService<IWolverineRuntime>(), provider.GetRequiredService<ILogger<AuditCompletenessCheck>>()));
+        if (options.Removal.Enabled) wolverine.Services.AddSingleton<IHostedService>(provider => new AuditRemoval(options, provider.GetRequiredService<ILogger<AuditRemoval>>()));
         return options;
     }
 }
@@ -89,7 +90,7 @@ internal sealed class CollectorStartup(AuditCollector collector, AuditStore stor
 
         if (mayChangeEvents)
         {
-            logger.LogWarning("The database user of the audit collector may change or delete stored events. Give it a user of its own: see the collectorRole of AuditDatabase.MigrateAsync.");
+            logger.LogWarning("The database user of the audit collector may change, delete or remove stored events. Give it a user of its own: see the collectorRole of AuditDatabase.MigrateAsync.");
         }
     }
 

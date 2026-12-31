@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="Migrations/*.sql" LogicalName="%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Schemas/*.json" LogicalName="%(Filename)%(Extension)" />
     <InternalsVisibleTo Include="MPAudit.Collector.Kafka" />
     <InternalsVisibleTo Include="MPAudit.AspNetCore" />
     <InternalsVisibleTo Include="MPAudit.Collector.Tests" />
@@ -14,5 +15,6 @@
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Npgsql" />
     <PackageReference Include="WolverineFx" />
+    <PackageReference Include="YamlDotNet" />
   </ItemGroup>
 </Project>

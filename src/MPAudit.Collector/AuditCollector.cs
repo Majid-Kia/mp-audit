@@ -66,6 +66,13 @@ public sealed class AuditCollector
                         break;
                 }
             }
+            catch (PostgresException exception) when (exception.SqlState == AuditStates.MonthRemoved)
+            {
+                var late = (AcceptedEvent)accepted;
+                await _store.QuarantineAsync(message, late, cancellationToken).ConfigureAwait(false);
+                Report(message, QuarantineReasons.MonthRemoved, late.Event.Data.RetentionClass);
+                return;
+            }
             catch (PostgresException exception) when (IsAboutTheValue(exception.SqlState))
             {
                 (reason, detail) = (QuarantineReasons.RefusedByDatabase, exception.SqlState);
@@ -73,6 +80,11 @@ public sealed class AuditCollector
         }
 
         await _store.QuarantineAsync(message, reason!, detail, cancellationToken).ConfigureAwait(false);
+        Report(message, reason!, detail);
+    }
+
+    private void Report(ReceivedAuditMessage message, string reason, string? detail)
+    {
         Count("quarantined", reason);
         _logger.LogError("An audit message from {Destination} was quarantined: {Reason} ({Detail}).", message.Destination, reason, detail);
     }

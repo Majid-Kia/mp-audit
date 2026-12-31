@@ -1,3 +1,4 @@
+using System.Xml;
 using MPAudit.Contracts;
 
 namespace MPAudit.Collector;
@@ -37,8 +38,28 @@ public sealed class AuditCollectorOptions
     /// <summary>How often the collector looks for what is missing.</summary>
     public TimeSpan CheckInterval { get; set; } = TimeSpan.FromMinutes(1);
 
+    /// <summary>Whether and when old events leave the audit log. Off by default.</summary>
+    public AuditRemovalOptions Removal { get; } = new();
+
     /// <summary>The registered producers.</summary>
     public IReadOnlyCollection<AuditProducer> Producers => _producers.Values;
+
+    /// <summary>
+    /// Takes the product, its tenant, its retention classes, their removal and its producers from the audit profile. What
+    /// code adds comes on top. The connection strings, of <see cref="Removal"/> too, are not in the profile.
+    /// </summary>
+    public AuditCollectorOptions UseProfile(AuditProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        (Product, SingleTenantId) = (profile.Product, profile.Content.Tenancy.DefaultTenant);
+        var retention = profile.Content.Retention;
+        RetentionClasses.UnionWith(retention.Classes.Keys);
+        foreach (var (name, period) in retention.Classes) Removal.Periods[name] = period;
+        (Removal.Enabled, Removal.HoldRule) = (retention.Removal == "on", retention.HoldRule == "partition" ? AuditHoldRule.Partition : AuditHoldRule.CopyWithProof);
+        if (profile.Content.LegalHold is { } holds) Removal.ReleaseGrace = XmlConvert.ToTimeSpan(holds.ReleaseGrace);
+        foreach (var producer in profile.Content.Producers) AddProducer(producer.Name, producer.EntityTypes, producer.Scopes.Contains("platform"));
+        return this;
+    }
 
     /// <summary>Registers a service that may report events.</summary>
     /// <param name="name">Its name, the same as in its <c>AddMPAuditPublishing</c>.</param>
@@ -78,6 +99,8 @@ public sealed class AuditCollectorOptions
         {
             if (AuditContract.Key(name).Length > 40) throw new ArgumentException($"The retention class '{name}' is longer than 40 characters.");
         }
+
+        Removal.Validate(RetentionClasses);
     }
 }
 

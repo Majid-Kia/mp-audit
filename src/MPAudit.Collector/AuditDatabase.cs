@@ -32,9 +32,13 @@ public static class AuditDatabase
     /// The existing database user that keeps the legal holds. It gets the right to add and decide holds, and to
     /// add the event of each step. Null without legal holds.
     /// </param>
+    /// <param name="removalRole">
+    /// The existing database user that removes events whose period has passed. It can do so only through functions, which
+    /// ask the period, the record of the removal and the legal holds. Null when nothing is to be removed.
+    /// </param>
     /// <param name="cancellationToken">Cancels the migration; nothing is then changed.</param>
     /// <returns>How many migrations were applied.</returns>
-    public static async Task<int> MigrateAsync(string connectionString, string? collectorRole = null, string? readerRole = null, string? holdRole = null, CancellationToken cancellationToken = default)
+    public static async Task<int> MigrateAsync(string connectionString, string? collectorRole = null, string? readerRole = null, string? holdRole = null, string? removalRole = null, CancellationToken cancellationToken = default)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -88,6 +92,22 @@ public static class AuditDatabase
                 GRANT UPDATE (state, version, selector, released_at) ON mpaudit.legal_holds TO {role};
                 GRANT UPDATE (decision, decided_by, decided_at, note) ON mpaudit.legal_hold_requests TO {role};
                 GRANT EXECUTE ON FUNCTION mpaudit.ensure_partition(text, timestamptz) TO {role};
+                """).ConfigureAwait(false);
+        }
+
+        if (removalRole is not null)
+        {
+            var role = new NpgsqlCommandBuilder().QuoteIdentifier(removalRole);
+            // It takes events away only through the functions, which check the period, the record and the holds. It adds
+            // events only to say what the holds keep.
+            await RunAsync($"""
+                GRANT USAGE ON SCHEMA mpaudit TO {role};
+                GRANT SELECT ON mpaudit.schema_versions, mpaudit.removals TO {role};
+                GRANT SELECT, INSERT ON mpaudit.events, mpaudit.identities TO {role};
+                GRANT SELECT, INSERT, DELETE ON mpaudit.held_events TO {role};
+                GRANT EXECUTE ON FUNCTION mpaudit.ensure_partition(text, timestamptz), mpaudit.close_months(text[], text[]), mpaudit.keeping_holds(interval),
+                    mpaudit.record_hold_check(text, date, jsonb, boolean), mpaudit.authorize_removal(text, date), mpaudit.remove_month(text, date, interval),
+                    mpaudit.forget_identities(text, date) TO {role};
                 """).ConfigureAwait(false);
         }
 

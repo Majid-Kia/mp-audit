@@ -370,6 +370,7 @@ public sealed class AuditDatabaseTests : CollectorTest
     [InlineData(4)]
     [InlineData(5)]
     [InlineData(6)]
+    [InlineData(7)]
     public async Task A_database_with_data_keeps_all_of_it_in_a_migration(int from)
     {
         await using var old = await AuditHost.CreateAsync(migrate: false);
@@ -394,11 +395,11 @@ public sealed class AuditDatabaseTests : CollectorTest
             await old.SqlAsync($"""
                 INSERT INTO mpaudit.producers (source, received_through) VALUES ('{first.Source}', 3);
                 INSERT INTO mpaudit.digests (source, id, number, sent_at, event_ids, payload_hashes, received_at) VALUES ('{first.Source}', gen_random_uuid(), 2, now(), ARRAY['{lost.Id}']::uuid[], ARRAY['{lost.Hash}'], now() - interval '1 day');
-                INSERT INTO mpaudit.missing_digests (source, number{(from == 6 ? ", through" : "")}) VALUES ('{first.Source}', 1{(from == 6 ? ", 1" : "")});
+                INSERT INTO mpaudit.missing_digests (source, number{(from >= 6 ? ", through" : "")}) VALUES ('{first.Source}', 1{(from >= 6 ? ", 1" : "")});
                 """);
         }
 
-        Assert.Equal(AuditDatabase.CurrentVersion - from, await AuditDatabase.MigrateAsync(old.Admin, old.Role, old.ReaderRole, old.HoldRole));
+        Assert.Equal(AuditDatabase.CurrentVersion - from, await AuditDatabase.MigrateAsync(old.Admin, old.Role, old.ReaderRole, old.HoldRole, old.RemovalRole));
         await old.StartAsync(collector => collector.CheckInterval = TimeSpan.FromMilliseconds(100));
         // The same event is known, and another one is stored next to it.
         await old.SendAsync(first, old.Event("second"));

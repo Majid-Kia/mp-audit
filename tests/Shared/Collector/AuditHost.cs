@@ -46,12 +46,14 @@ public sealed class AuditHost : IAsyncDisposable
     public string Role => "collector_" + _suffix;
     public string ReaderRole => "reader_" + _suffix;
     public string HoldRole => "holds_" + _suffix;
+    public string RemovalRole => "removal_" + _suffix;
     public ConcurrentBag<(LogLevel Level, string Text)> Log { get; } = [];
     public string AuditDatabaseName => "audit_" + _suffix;
     public string Admin => Database(AuditDatabaseName);
     public string CollectorConnection => new NpgsqlConnectionStringBuilder(Admin) { Username = Role, Password = Password, Pooling = true }.ConnectionString;
     public string ReaderConnection => new NpgsqlConnectionStringBuilder(CollectorConnection) { Username = ReaderRole }.ConnectionString;
     public string HoldConnection => new NpgsqlConnectionStringBuilder(CollectorConnection) { Username = HoldRole }.ConnectionString;
+    public string RemovalConnection => new NpgsqlConnectionStringBuilder(CollectorConnection) { Username = RemovalRole }.ConnectionString;
     public string Business => Database("host_" + _suffix);
 
     // Not pooled: a test cuts every connection to a database, and must not find a dead one of its own afterwards.
@@ -63,10 +65,11 @@ public sealed class AuditHost : IAsyncDisposable
         await RunAsync(Service.Postgres!, $"CREATE ROLE {host.Role} LOGIN PASSWORD '{Password}'");
         await RunAsync(Service.Postgres!, $"CREATE ROLE {host.ReaderRole} LOGIN PASSWORD '{Password}'");
         await RunAsync(Service.Postgres!, $"CREATE ROLE {host.HoldRole} LOGIN PASSWORD '{Password}'");
+        await RunAsync(Service.Postgres!, $"CREATE ROLE {host.RemovalRole} LOGIN PASSWORD '{Password}'");
         await RunAsync(Service.Postgres!, $"CREATE DATABASE {host.AuditDatabaseName}");
         await RunAsync(Service.Postgres!, $"CREATE DATABASE host_{host._suffix}");
         await RunAsync(host.Business, "CREATE TABLE notes (\"Id\" text PRIMARY KEY)");
-        if (migrate) await AuditDatabase.MigrateAsync(host.Admin, host.Role, host.ReaderRole, host.HoldRole);
+        if (migrate) await AuditDatabase.MigrateAsync(host.Admin, host.Role, host.ReaderRole, host.HoldRole, host.RemovalRole);
         return host;
     }
 
@@ -204,7 +207,7 @@ public sealed class AuditHost : IAsyncDisposable
 
         await RunAsync(Service.Postgres!, $"DROP DATABASE {AuditDatabaseName} WITH (FORCE)");
         await RunAsync(Service.Postgres!, $"DROP DATABASE host_{_suffix} WITH (FORCE)");
-        await RunAsync(Service.Postgres!, $"DROP ROLE {Role}, {ReaderRole}, {HoldRole}");
+        await RunAsync(Service.Postgres!, $"DROP ROLE {Role}, {ReaderRole}, {HoldRole}, {RemovalRole}");
     }
 
     public static async Task RunAsync(string connectionString, string sql)

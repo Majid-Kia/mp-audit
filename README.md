@@ -14,6 +14,7 @@ can be searched.
 | `MPAudit.Collector` | One backend of the product | Checks each event, stores it once in the audit database, and notices what is missing | First version |
 | `MPAudit.Collector.Kafka` | The same backend | Lets the collector receive from Kafka | First version |
 | `MPAudit.AspNetCore` | The same backend | Search, record history and export over REST | First version |
+| `MPAudit.Cli` | The pipeline of the product | The `mpaudit` command: checks the audit profile and writes the settings of each service | First version |
 
 ## Sending the records of a service
 
@@ -85,10 +86,11 @@ wolverine.ListenToMPAuditOnKafka(audit);
 
 Create the schema in the pipeline of the product, with a database user that may change it. The running collector uses
 another user, which can add events and cannot read, change or delete them. The search uses a third, which can only read,
-and the legal holds a fourth. Leave out the `holdRole` when you do not use them:
+the legal holds a fourth, and the removal of old events a fifth. Leave out those you do not use:
 
 ```csharp
-await AuditDatabase.MigrateAsync(adminConnectionString, collectorRole: "shop_audit_collector", readerRole: "shop_audit_reader", holdRole: "shop_audit_holds");
+await AuditDatabase.MigrateAsync(adminConnectionString, collectorRole: "shop_audit_collector", readerRole: "shop_audit_reader",
+    holdRole: "shop_audit_holds", removalRole: "shop_audit_removal");
 ```
 
 - An event that arrives twice is stored once.
@@ -99,6 +101,97 @@ await AuditDatabase.MigrateAsync(adminConnectionString, collectorRole: "shop_aud
 - Only the service itself may have the right to write to its topic. The topic is what proves who sent an event.
 - Only this backend may have the right to write to `<product>.audit-receipts.v1`. A service deletes its copies because of
   what it reads there. Each service reads the topic as a consumer group of its own.
+
+## One file for the whole product: the audit profile
+
+What is particular to the audit log of a product can stand in one file, which is reviewed like code. It replaces the calls
+that name services, roles, tenants and retention classes. One file for each environment, for example:
+
+```yaml
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Majid-Kia/mp-audit/main/src/MPAudit.Collector/Schemas/audit-profile.v1.schema.json
+schema: mpaudit.profile/v1
+product:
+  key: shop
+  environment: production
+tenancy:
+  mode: multi-with-platform   # Or multi, or single with a defaultTenant.
+  tenantClaim: tenant_id
+  platformScope:
+    readRoles: [platform-auditor]
+access:
+  roles:
+    auditor: [search, history, export]
+    platform-auditor: [search, quarantine, completeness]
+  dimensions:                 # Optional.
+    - name: city
+      claim: city_ids
+historyPermission:            # Optional. Without it the role alone decides.
+  mode: owner-callback
+retention:
+  classes:                    # Years, months and days: P1Y, P18M.
+    standard: P1Y
+    financial: P5Y
+  default: standard
+  removal: off                # Or on. See "Removing old events" before you turn it on.
+  holdRule: copy-with-proof   # Or partition.
+legalHold:                    # Optional.
+  roles:
+    request: legal-hold-requester
+    approve: legal-hold-approver
+    view: [auditor]
+  releaseGrace: P30D
+localRecords:                 # Optional. What each service keeps in its own database.
+  keepConfirmed: P30D
+  maxBacklogBytes: 5000000000
+producers:
+  - name: ordering
+    entityTypes: [Order, OrderLine]
+    historyEndpoint: https://ordering.internal/audit-permission
+    localRecords:
+      keepConfirmed: P7D      # A busy service.
+  - name: audit-backend       # The backend itself, so that searches are in the log too.
+    entityTypes: []
+    scopes: [tenant, platform]
+    historyByRole: true
+```
+
+The backend with the collector and the search reads it, and does not start when something in it is wrong. The error lists
+the wrong values with their lines, or else the parts that do not fit together. Connection strings are never in it:
+
+```csharp
+// The file must be in the output: <Content Include="audit-profile.yaml" CopyToOutputDirectory="PreserveNewest" />
+var profile = AuditProfile.Load(Path.Combine(AppContext.BaseDirectory, "audit-profile.yaml"));
+
+services.AddMPCoreTenancyFromClaim(profile.TenantClaim!); // Not for a single-tenant product.
+services.AddMPAuditApi(api =>
+{
+    api.UseProfile(profile).ConnectionString = auditDatabaseForReading;
+    api.UseLegalHolds(holds => holds.ConnectionString = auditDatabaseForHolds); // Only with legalHold in the file.
+});
+var audit = wolverine.AddMPAuditCollector(collector => collector.UseProfile(profile).ConnectionString = auditDatabase);
+```
+
+**A service does not read the file.** The pipeline of the product writes the settings of each service with the `mpaudit`
+command, and the service takes them from its configuration:
+
+```bash
+mpaudit profile validate audit-profile.yaml            # In the pipeline, before anything is deployed.
+mpaudit profile render audit-profile.yaml ordering > appsettings.mpaudit.json
+```
+
+```csharp
+builder.Configuration.AddJsonFile("appsettings.mpaudit.json");
+var settings = builder.Configuration.GetSection("MPAudit");
+services.AddMPAuditPublishing<OrderingContext>(audit => settings.GetSection("Publishing").Bind(audit));
+services.AddMPCoreAudit<OrderingContext>(AuditList.Declare, capture => settings.GetSection("Capture").Bind(capture));
+```
+
+- What code adds comes on top of the file. A reviewer who is to rely on the file must know that there is no such code.
+- The events about legal holds get the class with the longest period.
+- With `removal: on`, the collector also needs `collector.Removal.ConnectionString`.
+- Which fields are audited is not in the file. It is the audit list in the code of each service.
+- `adoption`, `failurePolicy`, `integrity` and other parts of the design that are not built yet are refused, and so is a
+  name that is not known. A file never promises something that does not happen.
 
 ## Noticing what is missing
 
@@ -240,8 +333,42 @@ api.AllowRole("auditor", AuditOperations.Search | AuditOperations.History | Audi
 - A change or a release counts only after its approval. Until then the hold stays as it was.
 - Each step and its event in the audit log are stored together. The event names the hold, not its case or its reason.
 - A hold never ends by itself. On the review date it only appears under `reviewDue=true`.
-- **Nothing removes events from the audit log yet**, so a hold does not have to stop anything yet. Whatever removes them
-  later must ask the holds first. If you remove partitions by hand, look at the holds before you do.
+- The removal of old events asks the holds first. If you remove partitions by hand, look at the holds before you do.
+
+## Removing old events
+
+**It is off until you turn it on, and what it removes does not come back.** Ask whoever is responsible for the law first:
+how long each class must be kept, and which holds must be approved before the first run. That run removes everything whose
+period has passed already.
+
+```csharp
+collector.Removal.Enabled = true;
+collector.Removal.ConnectionString = auditDatabaseForRemoval; // The removalRole.
+collector.Removal.Periods["standard"] = "P1Y";                // A class without a period is kept for ever.
+collector.Removal.Periods["financial"] = "P5Y";
+```
+
+With an audit profile, `retention.removal: on` does it, and only the connection string stays in the code.
+
+- Events go by whole months, one retention class at a time. The period begins at the end of the month, so an event of 3 March
+  2026 in a class of one year is removed on 1 April 2027 or a day later: the backend looks once a day (`Interval`).
+- **What a legal hold covers stays**, also after its period, and is found as before. The other events of that month go. With
+  `HoldRule = Partition` the whole month stays instead, with the events of every tenant.
+- A hold counts from its approval. A request that nobody has approved protects nothing.
+- A released hold still keeps its events for 30 days (`ReleaseGrace`), so that a release by mistake can be put right.
+- In doubt nothing is removed. If a hold cannot be read, the run stops, the log says so, and
+  `mpaudit.collector.removal.failures` goes up. Put an alert on it. If a hold is approved at the same moment, or the month is
+  being read, the removal gives way and tries again within 15 minutes.
+- A shorter period does not touch months that have ended while removal was on: for them the longer one counts, of the period
+  then and the period now. A longer period counts at once.
+- An event that arrives for a removed month goes to the quarantine, as `month-removed`. It does not count as missing.
+- The table `mpaudit.removals` records each removal: the month, the period, how many events there were, how many stayed, and
+  which holds were asked. The audit log itself gets an event for each hold that keeps events beyond their period
+  (`audit.hold.events-kept`), and when it does not any more (`audit.hold.events-given-up`).
+- The history of a record begins later when its first months are gone. Where a hold kept only a part, `missingBefore` also
+  names versions that were removed.
+- Only the user of the removal can remove events, and only through functions of the database that check the period, the record
+  and the holds. A backup still has what was removed, so its own retention must fit.
 
 ## Build and test
 

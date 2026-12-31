@@ -4,4 +4,5 @@ Copyright (c) The MP Audit contributors
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 It builds on, and is distributed separately from, these open-source projects, each under its own licence:
-MP Core (Apache-2.0), Wolverine (MIT), Entity Framework Core (MIT), Npgsql (PostgreSQL Licence).
+MP Core (Apache-2.0), Wolverine (MIT), Entity Framework Core (MIT), Npgsql (PostgreSQL Licence),
+YamlDotNet (MIT).

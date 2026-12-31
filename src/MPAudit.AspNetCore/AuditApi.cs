@@ -92,6 +92,12 @@ public static class AuditApiExtensions
             throw new InvalidOperationException("The audit search does not know the tenant of a caller: call AddMPCoreTenancyFromClaim, or set SingleTenantId.");
         }
 
+        // Two claims for one thing: the search would show the tenant of the one the reviewed file does not name.
+        if (options.TenantClaim is { } claim && endpoints.ServiceProvider.GetRequiredService<IOptions<TenantClaimOptions>>().Value.ClaimType is var used && used != claim)
+        {
+            throw new InvalidOperationException($"The audit profile takes the tenant from the claim '{claim}', and this host from '{used}': call AddMPCoreTenancyFromClaim with the TenantClaim of the profile.");
+        }
+
         if (options.RecordReads && !known.IsService(typeof(IAuditReadRecorder)))
         {
             throw new InvalidOperationException("Reads of the audit log are recorded with the business audit of the host: call AddMPCoreAudit, or set RecordReads to false.");

@@ -1,3 +1,4 @@
+using System.Xml;
 using MPAudit.Collector;
 
 namespace MPAudit.AspNetCore;
@@ -76,6 +77,45 @@ public sealed class AuditApiOptions
     internal IReadOnlyList<AuditDimension> Dimensions => _dimensions;
     internal IReadOnlyDictionary<string, Uri?> HistoryOwners => _historyOwners;
     internal AuditHoldOptions? Holds { get; private set; }
+
+    /// <summary>The claim the profile names for the tenant. The host has to use the same.</summary>
+    internal string? TenantClaim { get; private set; }
+
+    /// <summary>
+    /// Takes the tenancy, the roles, the access dimensions, who decides about a history, and the legal holds from the
+    /// audit profile. What code adds comes on top. The connection strings are not in the profile: set
+    /// <see cref="ConnectionString"/> and, when the profile has legal holds, theirs with <see cref="UseLegalHolds"/>.
+    /// </summary>
+    public AuditApiOptions UseProfile(AuditProfile profile)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        var content = profile.Content;
+        (SingleTenantId, TenantClaim) = (content.Tenancy.DefaultTenant, content.Tenancy.TenantClaim);
+        PlatformRoles.UnionWith(content.Tenancy.PlatformScope?.ReadRoles ?? []);
+        foreach (var (role, operations) in content.Access.Roles)
+        {
+            foreach (var operation in operations) AllowRole(role, Enum.Parse<AuditOperations>(operation, ignoreCase: true));
+        }
+
+        foreach (var dimension in content.Access.Dimensions)
+        {
+            if (dimension.Ordered is { } levels) AddOrderedDimension(dimension.Name, dimension.Claim, levels, dimension.Unknown == "show");
+            else AddDimension(dimension.Name, dimension.Claim, dimension.Unknown == "show");
+        }
+
+        if (content.HistoryPermission.Mode == "owner-callback")
+        {
+            HistoryOwnerTimeout = XmlConvert.ToTimeSpan(content.HistoryPermission.Timeout);
+            foreach (var producer in content.Producers) AddOwner(producer.Name, producer.HistoryEndpoint is { } endpoint ? new Uri(endpoint) : null);
+            // No service owns a legal hold. Without this the history of one would be closed.
+            if (content.LegalHold is not null) HistoryByRoleOnly(AuditHolds.Producer);
+        }
+
+        if (content.LegalHold is not { } hold) return this;
+        AllowRole(hold.Roles.Request, AuditOperations.RequestHolds).AllowRole(hold.Roles.Approve, AuditOperations.ApproveHolds);
+        foreach (var role in hold.Roles.View) AllowRole(role, AuditOperations.ViewHolds);
+        return UseLegalHolds(holds => (holds.Product, holds.RetentionClass, holds.MaxEntityIds, holds.RequireReviewDate) = (profile.Product, profile.LongestClass, hold.MaxEntityIds, hold.RequireReviewDate));
+    }
 
     /// <summary>Allows a role to do something. The name is a normalized role of MP Core. Repeated calls add up.</summary>
     public AuditApiOptions AllowRole(string role, AuditOperations operations)

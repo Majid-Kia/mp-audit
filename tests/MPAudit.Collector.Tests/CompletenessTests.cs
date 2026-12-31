@@ -178,10 +178,15 @@ public sealed class CompletenessTests : CollectorTest
     {
         await Audit.SqlAsync("""
             ALTER TABLE mpaudit.missing_digests DROP COLUMN through;
-            DELETE FROM mpaudit.schema_versions WHERE version = 6;
+            DELETE FROM mpaudit.schema_versions WHERE version >= 6;
+            DROP SCHEMA mpaudit_held;
+            DROP VIEW mpaudit.months;
+            DROP TABLE mpaudit.removals, mpaudit.held_events;
+            DROP INDEX mpaudit.identities_time;
+            DROP FUNCTION mpaudit.close_months, mpaudit.keeping_holds, mpaudit.record_hold_check, mpaudit.authorize_removal, mpaudit.remove_month, mpaudit.forget_identities;
             INSERT INTO mpaudit.missing_digests (source, number) VALUES ('mp://p/orders', 4), ('mp://p/orders', 9);
             """);
-        Assert.Equal(1, await AuditDatabase.MigrateAsync(Audit.Admin, Audit.Role, Audit.ReaderRole, Audit.HoldRole));
+        Assert.Equal(2, await AuditDatabase.MigrateAsync(Audit.Admin, Audit.Role, Audit.ReaderRole, Audit.HoldRole));
         Assert.Equal(2, await Audit.CountAsync("mpaudit.missing_digests WHERE through = number"));
     }
 

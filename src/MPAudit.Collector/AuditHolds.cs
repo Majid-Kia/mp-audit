@@ -43,7 +43,7 @@ public sealed class AuditHoldOptions
 /// The legal holds of one product. One person asks for a hold, for another selector or for the release, and another
 /// person decides. Each step and the event about it in the audit log commit together. The caller has checked the roles.
 /// </summary>
-/// <remarks>Nothing removes events from the audit log yet. Whatever does so later must ask the holds first.</remarks>
+/// <remarks>The removal of old events asks the holds first. See <see cref="AuditRemovalOptions"/>.</remarks>
 public sealed class AuditHolds : IAsyncDisposable
 {
     /// <summary>The producer of the events about the holds. No service may be registered under it.</summary>
@@ -236,23 +236,30 @@ public sealed class AuditHolds : IAsyncDisposable
     /// </summary>
     private async Task<AuditHold> FinishAsync(Session session, Guid id, string scope, int version, string step, AuditHoldActor actor, CancellationToken cancellationToken)
     {
-        var activity = Activity.Current is { IdFormat: ActivityIdFormat.W3C } current ? current : null;
-        var auditEvent = PayloadHash.Seal(new AuditEvent
-        {
-            Id = Guid.CreateVersion7().ToString(), Source = AuditContract.SourceOf(_options.Product, Producer), Type = AuditContract.TypeOf(AuditCategories.Action), Time = DateTimeOffset.UtcNow,
-            Data = new AuditEventData
-            {
-                Product = _options.Product, Producer = Producer, Category = AuditCategories.Action, Module = "Audit", Action = step, Outcome = AuditOutcomes.Succeeded,
-                Scope = scope == "platform" ? new(AuditEventScope.Platform, null) : new(AuditEventScope.Tenant, scope["tenant:".Length..]),
-                Actor = new("user", actor.SubjectId, actor.ClientId, null), RetentionClass = _options.RetentionClass, Entity = new(EntityType, id.ToString(), version),
-                TraceId = activity?.TraceId.ToString(), SpanId = activity?.SpanId.ToString(),
-            },
-        });
-        var stored = await AuditStore.StoreAsync(session.Connection, session.Transaction, new(Guid.Parse(auditEvent.Id), scope, auditEvent), JsonSerializer.SerializeToUtf8Bytes(auditEvent), cancellationToken).ConfigureAwait(false);
-        if (stored != StoreResult.Stored) throw new InvalidOperationException($"The event of a legal hold was not stored: {stored}.");
+        await StoreEventAsync(session.Connection, session.Transaction, _options.Product, _options.RetentionClass, step, id, scope, version, new("user", actor.SubjectId, actor.ClientId, null), new Dictionary<string, string>(), cancellationToken).ConfigureAwait(false);
         var hold = await ReadAsync(session, id, cancellationToken).ConfigureAwait(false);
         await session.Transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return hold!;
+    }
+
+    /// <summary>Puts an event about a hold into the audit log, within a transaction of the caller.</summary>
+    internal static async Task StoreEventAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, string product, string retentionClass, string action, Guid hold, string scope, int version,
+        AuditEventActor actor, IReadOnlyDictionary<string, string> metadata, CancellationToken cancellationToken)
+    {
+        var activity = Activity.Current is { IdFormat: ActivityIdFormat.W3C } current ? current : null;
+        var auditEvent = PayloadHash.Seal(new AuditEvent
+        {
+            Id = Guid.CreateVersion7().ToString(), Source = AuditContract.SourceOf(product, Producer), Type = AuditContract.TypeOf(AuditCategories.Action), Time = DateTimeOffset.UtcNow,
+            Data = new AuditEventData
+            {
+                Product = product, Producer = Producer, Category = AuditCategories.Action, Module = "Audit", Action = action, Outcome = AuditOutcomes.Succeeded,
+                Scope = scope == "platform" ? new(AuditEventScope.Platform, null) : new(AuditEventScope.Tenant, scope["tenant:".Length..]),
+                Actor = actor, RetentionClass = retentionClass, Entity = new(EntityType, hold.ToString(), version), Metadata = metadata,
+                TraceId = activity?.TraceId.ToString(), SpanId = activity?.SpanId.ToString(),
+            },
+        });
+        var stored = await AuditStore.StoreAsync(connection, transaction, new(Guid.Parse(auditEvent.Id), scope, auditEvent), JsonSerializer.SerializeToUtf8Bytes(auditEvent), cancellationToken).ConfigureAwait(false);
+        if (stored != StoreResult.Stored) throw new InvalidOperationException($"The event of a legal hold was not stored: {stored}.");
     }
 
     private static async Task<AuditHold?> ReadAsync(Session session, Guid id, CancellationToken cancellationToken) =>

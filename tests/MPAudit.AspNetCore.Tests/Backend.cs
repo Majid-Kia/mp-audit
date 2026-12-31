@@ -52,8 +52,10 @@ public sealed class Backend : IAsyncDisposable
     /// <param name="configure">Changes the options of the search.</param>
     /// <param name="services">Changes the services of the host, last.</param>
     /// <param name="messaging">Also runs the collector and the relay here, as a producer named "backend".</param>
+    /// <param name="profile">The audit profile. It then takes the place of everything the host says in code.</param>
+    /// <param name="tenantClaim">The claim the host reads the tenant from.</param>
     /// <param name="defaultTenant">The tenant of a record that has none, for a single-tenant product.</param>
-    public static async Task<Backend> StartAsync(AuditHost audit, Action<AuditApiOptions>? configure = null, Action<IServiceCollection>? services = null, Action<AuditCollectorOptions>? messaging = null, string? defaultTenant = null)
+    public static async Task<Backend> StartAsync(AuditHost audit, Action<AuditApiOptions>? configure = null, Action<IServiceCollection>? services = null, Action<AuditCollectorOptions>? messaging = null, string? defaultTenant = null, AuditProfile? profile = null, string? tenantClaim = null)
     {
         var builder = WebApplication.CreateBuilder();
         builder.Logging.ClearProviders().AddProvider(audit.LogProvider);
@@ -65,7 +67,7 @@ public sealed class Backend : IAsyncDisposable
             bearer.ValidAudiences.Add("audit");
         });
         builder.Services.AddMPCoreAuthorization();
-        builder.Services.AddMPCoreTenancyFromClaim();
+        builder.Services.AddMPCoreTenancyFromClaim(tenantClaim ?? "tenant_id");
         builder.Services.PostConfigure<JwtBearerOptions>(JwtBearerDefaults.AuthenticationScheme, bearer =>
         {
             var configuration = new OpenIdConnectConfiguration { Issuer = Issuer };
@@ -79,6 +81,13 @@ public sealed class Backend : IAsyncDisposable
         builder.Services.AddMPAuditApi(api =>
         {
             api.ConnectionString = audit.ReaderConnection;
+            if (profile is not null)
+            {
+                api.UseProfile(profile).UseLegalHolds(holds => holds.ConnectionString = audit.HoldConnection);
+                configure?.Invoke(api);
+                return;
+            }
+
             api.AllowRole("auditor", AuditOperations.Search | AuditOperations.History | AuditOperations.Export);
             api.AllowRole("searcher", AuditOperations.Search);
             api.PlatformRoles.Add("platform-auditor");
@@ -107,6 +116,12 @@ public sealed class Backend : IAsyncDisposable
                     options.ListenToKafkaTopic(AuditContract.ReceiptsDestination(audit.Product));
                     options.ListenToMPAuditOnKafka(options.AddMPAuditCollector(collector =>
                     {
+                        if (profile is not null)
+                        {
+                            collector.UseProfile(profile).ConnectionString = audit.CollectorConnection;
+                            return;
+                        }
+
                         (collector.Product, collector.ConnectionString) = (audit.Product, audit.CollectorConnection);
                         collector.RetentionClasses.UnionWith(["standard", "legal"]);
                         collector.AddProducer("backend", [], mayUsePlatformScope: true);
