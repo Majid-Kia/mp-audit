@@ -14,8 +14,10 @@ namespace MPAudit.Collector;
 public sealed class AuditCollector
 {
     private static readonly Meter Meter = new("MPAudit.Collector");
-    private static readonly Counter<long> Received = Meter.CreateCounter<long>("mpaudit.collector.messages", description: "Messages brought to an end, by result: stored, repeated or quarantined.");
+    private static readonly Counter<long> Received = Meter.CreateCounter<long>("mpaudit.collector.messages", description: "Messages brought to an end, by result: stored, repeated, digest or quarantined.");
     private static readonly Counter<long> Waits = Meter.CreateCounter<long>("mpaudit.collector.waits", description: "Attempts to store a message that failed and are tried again.");
+    /// <summary>What Wolverine sends to a topic to find out whether the broker is back. It is no message of a producer.</summary>
+    private static readonly byte[] Probe = [1, 2, 3, 4];
     private readonly AuditGate _gate;
     private readonly AuditStore _store;
     private readonly CancellationToken _stopping;
@@ -38,12 +40,20 @@ public sealed class AuditCollector
     {
         ArgumentNullException.ThrowIfNull(message);
         if (_abandoned) throw new OperationCanceledException("The host is stopping, and an earlier message was left in the broker.");
+        if (message.Body.AsSpan().SequenceEqual(Probe)) return;
         var (accepted, reason, detail) = _gate.Check(message);
         if (accepted is not null)
         {
             try
             {
-                switch (await _store.StoreAsync(accepted, message.Body, cancellationToken).ConfigureAwait(false))
+                if (accepted is AcceptedDigest digest)
+                {
+                    await _store.StoreAsync(digest, cancellationToken).ConfigureAwait(false);
+                    Count("digest");
+                    return;
+                }
+
+                switch (await _store.StoreAsync((AcceptedEvent)accepted, message.Body, cancellationToken).ConfigureAwait(false))
                 {
                     case StoreResult.Stored:
                         Count("stored");

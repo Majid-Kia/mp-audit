@@ -219,6 +219,10 @@
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "shortened": {
+          "const": true,
+          "description": "Long texts were cut, because the record was too large for one message."
         }
       },
       "required": [

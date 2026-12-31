@@ -67,6 +67,8 @@ public sealed class AccessTests : SearchTest
             var (status, body) = await backend.GetAsync(path, Token(["auditor"], null));
             Assert.Equal(HttpStatusCode.Forbidden, status);
             Assert.Contains("NO_READABLE_SCOPE", body);
+            // Longer than any tenant MP Core can store.
+            Assert.Equal((HttpStatusCode.Forbidden, HttpStatusCode.OK), ((await backend.GetAsync(path, Token(["auditor"], new('a', 129)))).Status, (await backend.GetAsync(path, Token(["auditor"], new('a', 128)))).Status));
             Assert.Equal(HttpStatusCode.OK, (await backend.GetAsync(path)).Status);
         }
 
@@ -145,7 +147,7 @@ public sealed class AccessTests : SearchTest
         await Audit.StoreAsync(Event("1"));
         foreach (var sql in new[]
         {
-            "INSERT INTO mpaudit.events SELECT * FROM mpaudit.events", "UPDATE mpaudit.events SET action = 'x'", "DELETE FROM mpaudit.events", "SELECT * FROM mpaudit.quarantine",
+            "INSERT INTO mpaudit.events SELECT * FROM mpaudit.events", "UPDATE mpaudit.events SET action = 'x'", "DELETE FROM mpaudit.events", "DELETE FROM mpaudit.quarantine", "DELETE FROM mpaudit.digests", "UPDATE mpaudit.producers SET silent = false", "SELECT * FROM mpaudit.legal_holds",
             "SELECT * FROM mpaudit.identities", "SELECT * FROM mpaudit.\"events_standard_202605\"", "SELECT * FROM mpaudit.events_standard", "SELECT mpaudit.ensure_partition('standard', now())",
         })
         {
@@ -159,10 +161,11 @@ public sealed class AccessTests : SearchTest
         async Task<string> Refused(Action<AuditApiOptions>? configure, Action<IServiceCollection>? services = null) =>
             (await Assert.ThrowsAsync<InvalidOperationException>(async () => await (await StartAsync(Audit, configure, services)).DisposeAsync())).Message;
         Assert.Contains("does not separate the tenants", await Refused(options => options.ConnectionString = Audit.Admin));
+        Assert.Contains("holdRole", await Refused(options => options.UseLegalHolds(holds => holds.ConnectionString = Audit.Admin)));
         Assert.Contains("AddMPCoreTenancyFromClaim", await Refused(null, services => services.RemoveAll<ITenantContext>()));
         Assert.Contains("AddMPCoreAudit", await Refused(null, services => services.RemoveAll<IAuditReadRecorder>()));
-        await Audit.SqlAsync("DELETE FROM mpaudit.schema_versions WHERE version = 2");
-        Assert.Contains("schema version 1", await Refused(null));
+        await Audit.SqlAsync("DELETE FROM mpaudit.schema_versions WHERE version >= 4");
+        Assert.Contains("schema version 3", await Refused(null));
     }
 }
 
@@ -192,6 +195,34 @@ public sealed class QueryTests : SearchTest
         Assert.All(found, item => Assert.True(PayloadHash.IsValid(item.Event)));
         Assert.EndsWith("\"next\":null}", (await backend.GetAsync("search?limit=95")).Body);
         Assert.Equal(50, (await backend.SearchAsync()).Items.Count);
+    }
+
+    /// <summary>Whether a page costs as much as the page, or as much as the log. Counted by PostgreSQL, because a time says little.</summary>
+    [IntegrationFact]
+    public async Task A_page_of_a_large_log_reads_only_a_page()
+    {
+        await Audit.StoreAsync(Event("tenant"), Event("platform", 0, null));
+        await Audit.SqlAsync("""
+            INSERT INTO mpaudit.events (source, event_id, event_time, producer, scope, retention_class, category, module, action, outcome, actor_kind, event)
+                SELECT source, gen_random_uuid(), event_time - n * interval '10 seconds', producer, scope, retention_class, category, module, action, outcome, actor_kind, event
+                FROM mpaudit.events, generate_series(1, 30000) n;
+            ANALYZE mpaudit.events;
+            SELECT pg_stat_reset();
+            """);
+        await using (var backend = await StartAsync(Audit))
+        {
+            foreach (var token in new[] { Token(["auditor"]), Token(["auditor", "platform-auditor"]) })
+            {
+                var first = await backend.SearchAsync("limit=50", token);
+                var second = await backend.SearchAsync("limit=50&cursor=" + first.Next, token);
+                Assert.Equal((50, 50), (first.Items.Count, second.Items.Count));
+            }
+        }
+
+        // PostgreSQL adds up what a connection did when it ends.
+        const string Read = "SELECT coalesce(sum(seq_tup_read + idx_tup_fetch), 0)::bigint FROM pg_stat_user_tables WHERE relname LIKE 'events%'";
+        for (var end = DateTime.UtcNow.AddSeconds(10); await Audit.ScalarAsync<long>(Read) == 0 && DateTime.UtcNow < end;) await Task.Delay(100);
+        Assert.InRange(await Audit.ScalarAsync<long>(Read), 200, 2000);
     }
 
     [IntegrationFact]
@@ -285,6 +316,18 @@ public sealed class QueryTests : SearchTest
             Assert.True(status == HttpStatusCode.ServiceUnavailable && body.Contains("AUDIT_DATABASE_UNAVAILABLE"), $"{status} {body}");
         }
 
+        // The first request after a restart of PostgreSQL finds only connections that died with it.
+        await Audit.GiveDatabaseBackAsync();
+        foreach (var path in new[] { "search", "legal-holds" })
+        {
+            var token = Token(["auditor", "viewer"]);
+            Assert.Equal((path, HttpStatusCode.OK), (path, (await backend.GetAsync(path, token)).Status));
+            await Audit.TakeDatabaseAwayAsync();
+            await Audit.GiveDatabaseBackAsync();
+            Assert.Equal((path, HttpStatusCode.OK), (path, (await backend.GetAsync(path, token)).Status));
+        }
+
+        await Audit.TakeDatabaseAwayAsync();
         // A business backend starts without the audit database.
         await using var second = await StartAsync(Audit);
         Assert.Equal(HttpStatusCode.ServiceUnavailable, (await second.GetAsync("search")).Status);
@@ -374,6 +417,14 @@ public sealed class RecordedReadTests : SearchTest
             Assert.DoesNotContain("secret", body);
         }
 
+        // Too many records of this host itself wait to be sent. That passes, so it is no defect.
+        await using var full = await StartAsync(Audit, services: services => services.AddSingleton<IAuditCapacity, NoRoom>());
+        foreach (var path in new[] { "search", "history?producer=orders&entityType=Order&entityId=secret", "export?" + Year })
+        {
+            var (status, body) = await full.GetAsync(path);
+            Assert.True(status == HttpStatusCode.ServiceUnavailable && body.Contains("AUDIT_BACKLOG_FULL") && !body.Contains("secret"), $"{status} {body}");
+        }
+
         await using var silent = await StartAsync(Audit, options => options.RecordReads = false, services => services.RemoveAll<IAuditReadRecorder>());
         Assert.Equal("secret", await silent.FoundAsync());
     }
@@ -424,6 +475,11 @@ public sealed class RecordedReadTests : SearchTest
         Assert.InRange(int.Parse(recorder.Records.Last()[7..]), 1, 199);
     }
 
+    private sealed class NoRoom : IAuditCapacity
+    {
+        public AuditCapacity Current => AuditCapacity.GapRecordsOnly;
+    }
+
     private sealed class Recorder : IAuditReadRecorder
     {
         public bool Fails { get; init; } = true;
@@ -467,5 +523,15 @@ public sealed class ApiOptionsTests
         Refused<ArgumentException>(o => o.AddOrderedDimension("class", "clearance", []));
         Refused<ArgumentException>(o => o.AddOrderedDimension("class", "clearance", ["a", "a"]));
         Assert.Throws<InvalidOperationException>(() => new AuditApiOptions { ConnectionString = "Host=x" }.Validate());
+
+        // The token of a caller must not cross a network in the clear.
+        Refused<ArgumentException>(o => o.AskHistoryOwner("orders", new("http://orders.internal/permission")));
+        Refused<ArgumentException>(o => o.AskHistoryOwner("orders", new("/permission", UriKind.Relative)));
+        Refused<ArgumentException>(o => o.AskHistoryOwner("orders", new("https://orders.internal/permission")).HistoryByRoleOnly("orders"));
+        static void Holds(AuditHoldOptions h) => (h.ConnectionString, h.Product, h.RetentionClass) = ("Host=x", "shop", "legal");
+        Refused<InvalidOperationException>(o => o.AllowRole("legal", AuditOperations.RequestHolds));
+        Refused<InvalidOperationException>(o => o.UseLegalHolds(Holds));
+        Refused<InvalidOperationException>(o => o.UseLegalHolds(Holds).AllowRole("legal", AuditOperations.RequestHolds));
+        Refused<ArgumentException>(o => o.UseLegalHolds(h => { Holds(h); h.RetentionClass = ""; }).AllowRole("legal", AuditOperations.RequestHolds | AuditOperations.ApproveHolds));
     }
 }

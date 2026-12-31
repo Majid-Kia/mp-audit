@@ -8,8 +8,30 @@ public static partial class AuditContract
     /// <summary>Identifies the schema of contract version 2, in <see cref="AuditEvent.DataSchema"/>.</summary>
     public const string Schema = "urn:mp-audit:schema:audit-event:v2";
 
-    /// <summary>The destination one producer writes its events to: a topic or a queue.</summary>
+    /// <summary>Identifies the schema of <see cref="AuditDigest"/>.</summary>
+    public const string DigestSchema = "urn:mp-audit:schema:audit-digest:v1";
+
+    /// <summary>The <see cref="AuditDigest.Type"/> of every digest.</summary>
+    public const string DigestType = "mp.audit.digest.v1";
+
+    /// <summary>Identifies the schema of <see cref="AuditReceipt"/>.</summary>
+    public const string ReceiptSchema = "urn:mp-audit:schema:audit-receipt:v1";
+
+    /// <summary>The <see cref="AuditReceipt.Type"/> of every receipt.</summary>
+    public const string ReceiptType = "mp.audit.receipt.v1";
+
+    /// <summary>The destination one producer writes its events and digests to: a topic or a queue.</summary>
     public static string EventsDestination(string product, string producer) => $"{Key(product)}.audit.v1.{Key(producer)}";
+
+    /// <summary>
+    /// The destination the audit log writes its receipts to, one for the product. Every service reads all of it, each
+    /// as a consumer group of its own. Only the backend with the collector may write to it: a service deletes its own
+    /// copy of a record when a receipt confirms it.
+    /// </summary>
+    public static string ReceiptsDestination(string product) => $"{Key(product)}.audit-receipts.v1";
+
+    /// <summary>The <see cref="AuditReceipt.Source"/>: the audit log of the product.</summary>
+    public static string SourceOf(string product) => $"mp://{Key(product)}";
 
     /// <summary>The <see cref="AuditEvent.Source"/> of one producer.</summary>
     public static string SourceOf(string product, string producer) => $"mp://{Key(product)}/{Key(producer)}";
@@ -19,6 +41,12 @@ public static partial class AuditContract
 
     /// <summary>The JSON Schema of contract version 2.</summary>
     public static Stream OpenSchema() => typeof(AuditContract).Assembly.GetManifestResourceStream("audit-event.v2.schema.json")!;
+
+    /// <summary>The JSON Schema of <see cref="AuditDigest"/>.</summary>
+    public static Stream OpenDigestSchema() => typeof(AuditContract).Assembly.GetManifestResourceStream("audit-digest.v1.schema.json")!;
+
+    /// <summary>The JSON Schema of <see cref="AuditReceipt"/>.</summary>
+    public static Stream OpenReceiptSchema() => typeof(AuditContract).Assembly.GetManifestResourceStream("audit-receipt.v1.schema.json")!;
 
     /// <summary>
     /// Returns <paramref name="key"/> when it can name a product or a producer: a lowercase letter, then lowercase

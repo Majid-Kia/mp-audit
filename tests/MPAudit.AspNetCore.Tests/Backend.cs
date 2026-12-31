@@ -31,7 +31,7 @@ namespace MPAudit.AspNetCore.Tests;
 
 public sealed class BackendContext(DbContextOptions<BackendContext> options, TimeProvider clock) : MPCoreDbContext(options, clock)
 {
-    protected override void OnModelCreating(ModelBuilder modelBuilder) => modelBuilder.ApplyMPCoreAudit(AuditTableShape.Collected);
+    protected override void OnModelCreating(ModelBuilder modelBuilder) => modelBuilder.ApplyMPCoreAudit(AuditTableShape.Collected).ApplyMPAuditPublishing();
 }
 
 /// <summary>
@@ -82,6 +82,8 @@ public sealed class Backend : IAsyncDisposable
             api.AllowRole("auditor", AuditOperations.Search | AuditOperations.History | AuditOperations.Export);
             api.AllowRole("searcher", AuditOperations.Search);
             api.PlatformRoles.Add("platform-auditor");
+            api.AllowRole("operator", AuditOperations.Quarantine | AuditOperations.Completeness).AllowRole("legal", AuditOperations.RequestHolds).AllowRole("lead", AuditOperations.ApproveHolds).AllowRole("viewer", AuditOperations.ViewHolds);
+            api.UseLegalHolds(holds => (holds.ConnectionString, holds.Product, holds.RetentionClass) = (audit.HoldConnection, audit.Product, "legal"));
             configure?.Invoke(api);
         });
         if (messaging is null)
@@ -91,7 +93,7 @@ public sealed class Backend : IAsyncDisposable
         else
         {
             builder.Services.AddMPCoreWolverineDbContext<BackendContext>((provider, options) => options.UseNpgsql(audit.Business).UseMPCoreAudit(provider));
-            builder.Services.AddMPAuditPublishing(relay => (relay.Product, relay.Producer, relay.PollInterval) = (audit.Product, "backend", TimeSpan.FromMilliseconds(100)));
+            builder.Services.AddMPAuditPublishing<BackendContext>(relay => (relay.Product, relay.Producer, relay.PollInterval) = (audit.Product, "backend", TimeSpan.FromMilliseconds(100)));
             builder.Host.UseMPCoreWolverine<BackendContext>(
                 new WolverineFoundationOptions { ServiceName = "backend", PersistenceConnectionString = audit.Business, PersistenceSchemaName = "wolverine", ApplicationAssembly = typeof(Backend).Assembly },
                 options =>
@@ -101,10 +103,12 @@ public sealed class Backend : IAsyncDisposable
                     options.Discovery.DisableConventionalDiscovery();
                     options.UseMPCoreKafka(new KafkaTransportOptions { BootstrapServers = Service.Kafka!, AutoProvision = true });
                     options.PublishMessage<AuditEvent>().ToKafkaTopic(AuditContract.EventsDestination(audit.Product, "backend")).UseDurableOutbox();
+                    options.PublishMessage<AuditDigest>().ToKafkaTopic(AuditContract.EventsDestination(audit.Product, "backend")).UseDurableOutbox();
+                    options.ListenToKafkaTopic(AuditContract.ReceiptsDestination(audit.Product));
                     options.ListenToMPAuditOnKafka(options.AddMPAuditCollector(collector =>
                     {
                         (collector.Product, collector.ConnectionString) = (audit.Product, audit.CollectorConnection);
-                        collector.RetentionClasses.Add("standard");
+                        collector.RetentionClasses.UnionWith(["standard", "legal"]);
                         collector.AddProducer("backend", [], mayUsePlatformScope: true);
                         messaging(collector);
                     }));
@@ -152,6 +156,16 @@ public sealed class Backend : IAsyncDisposable
         using var client = new HttpClient { BaseAddress = Address };
         if (token != "") client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token ?? Token(["auditor"]));
         using var response = await client.GetAsync("/v1/audit/" + path);
+        return (response.StatusCode, await response.Content.ReadAsStringAsync());
+    }
+
+    /// <summary>Posts JSON, given as text or as an object.</summary>
+    public async Task<(HttpStatusCode Status, string Body)> PostAsync(string path, object body, string token, string type = "application/json")
+    {
+        using var client = new HttpClient { BaseAddress = Address };
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using var content = new StringContent(body as string ?? JsonSerializer.Serialize(body), System.Text.Encoding.UTF8, type);
+        using var response = await client.PostAsync("/v1/audit/" + path, content);
         return (response.StatusCode, await response.Content.ReadAsStringAsync());
     }
 

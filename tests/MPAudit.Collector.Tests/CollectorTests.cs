@@ -7,6 +7,7 @@ using MPAudit.Collector.Kafka;
 using MPAudit.Contracts;
 using MPAudit.Tests;
 using Npgsql;
+using Wolverine;
 using Wolverine.Kafka;
 using Wolverine.Runtime;
 using Xunit;
@@ -123,6 +124,8 @@ public sealed class CollectorTests : CollectorTest
             ("refused-by-database", Json(Audit.Event(Incompressible(9000)))),
         ];
         await Audit.SendAsync([.. bad.Select(message => message.Body)]);
+        // What Wolverine sends to find out whether Kafka is back is not a bad message. A producer in trouble sends many.
+        await Audit.SendAsync(Envelope.ForPing(new Uri("kafka://topic/x")).Data);
         await Audit.SendAsync(good);
 
         await Audit.UntilAsync("mpaudit.events", 1);
@@ -173,6 +176,11 @@ public sealed class CollectorTests : CollectorTest
     {
         async Task<string> Refused(Func<Task> start) => (await Assert.ThrowsAsync<InvalidOperationException>(start)).Message;
         Assert.Contains("does not listen", await Refused(() => Audit.StartAsync(listen: (_, _) => { })));
+        Assert.Contains("cannot answer the services", await Refused(() => Audit.StartAsync(listen: (options, _) =>
+        {
+            options.ListenToKafkaTopic(Audit.Topic).ProcessInline();
+            options.PublishMessage<AuditReceipt>().ToKafkaTopic(Audit.Product + ".elsewhere");
+        })));
         Assert.Contains("must be Inline", await Refused(() => Audit.StartAsync(listen: (options, audit) =>
             options.ListenToKafkaTopic(Audit.Topic).BufferedInMemory())));
 
@@ -287,12 +295,13 @@ public sealed class CollectorLongOutageTests : CollectorTest
         await Audit.TakeDatabaseAwayAsync();
         await Audit.SendAsync([.. Enumerable.Range(0, 5).Select(i => Audit.Event(i.ToString()))]);
         await Task.Delay(9000);
+        // As many as the stack once took, however busy the computer is.
+        await UntilLoggedAsync("could not be stored", 1000);
         await Audit.GiveDatabaseBackAsync();
         await Audit.UntilAsync("mpaudit.events", 6);
         await UntilOffsetAsync(6);
         await Audit.SendAsync(Audit.Event("after"));
         await Audit.UntilAsync("mpaudit.events", 7);
-        Assert.InRange(Audit.Log.Count(entry => entry.Text.Contains("could not be stored")), 1000, int.MaxValue);
         Assert.Equal((0, 0), (await Audit.CountAsync("mpaudit.quarantine"), await Audit.DeadLettersAsync()));
     }
 }
@@ -353,6 +362,56 @@ public sealed class AuditDatabaseTests : CollectorTest
         Assert.Equal(0, await AuditDatabase.MigrateAsync(empty.Admin, empty.Role));
     }
 
+    /// <summary>What a product stored under any earlier version is still there after the migration, and is found and used as before.</summary>
+    [IntegrationTheory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public async Task A_database_with_data_keeps_all_of_it_in_a_migration(int from)
+    {
+        await using var old = await AuditHost.CreateAsync(migrate: false);
+        await old.SqlAsync("CREATE SCHEMA mpaudit; CREATE TABLE mpaudit.schema_versions (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
+        foreach (var name in typeof(AuditDatabase).Assembly.GetManifestResourceNames().Where(name => name.EndsWith(".sql")).Order().Take(from))
+        {
+            using var script = new StreamReader(typeof(AuditDatabase).Assembly.GetManifestResourceStream(name)!);
+            await old.SqlAsync(await script.ReadToEndAsync());
+            await old.SqlAsync($"INSERT INTO mpaudit.schema_versions (version) VALUES ({int.Parse(name[..3])})");
+        }
+
+        var (first, lost) = (old.Event("first"), old.Event("lost"));
+        await using (var store = new AuditStore(old.Admin))
+        {
+            Assert.Equal(StoreResult.Stored, await store.StoreAsync(new AcceptedEvent(Guid.Parse(first.Id), "tenant:t-1", first), JsonSerializer.SerializeToUtf8Bytes(first), default));
+            await store.QuarantineAsync(new(old.Topic, "x"u8.ToArray()), "malformed", null, default);
+        }
+
+        if (from >= 3) await old.SqlAsync("INSERT INTO mpaudit.legal_holds (id, scope, state, selector, case_reference, reason, authority) VALUES (gen_random_uuid(), 'tenant:t-1', 'active', '{\"producer\":\"orders\"}', 'c', 'r', 'a')");
+        if (from >= 4)
+        {
+            await old.SqlAsync($"""
+                INSERT INTO mpaudit.producers (source, received_through) VALUES ('{first.Source}', 3);
+                INSERT INTO mpaudit.digests (source, id, number, sent_at, event_ids, payload_hashes, received_at) VALUES ('{first.Source}', gen_random_uuid(), 2, now(), ARRAY['{lost.Id}']::uuid[], ARRAY['{lost.Hash}'], now() - interval '1 day');
+                INSERT INTO mpaudit.missing_digests (source, number{(from == 6 ? ", through" : "")}) VALUES ('{first.Source}', 1{(from == 6 ? ", 1" : "")});
+                """);
+        }
+
+        Assert.Equal(AuditDatabase.CurrentVersion - from, await AuditDatabase.MigrateAsync(old.Admin, old.Role, old.ReaderRole, old.HoldRole));
+        await old.StartAsync(collector => collector.CheckInterval = TimeSpan.FromMilliseconds(100));
+        // The same event is known, and another one is stored next to it.
+        await old.SendAsync(first, old.Event("second"));
+        await old.UntilAsync("mpaudit.events", 2);
+        Assert.Equal((1, from >= 3 ? 1 : 0), (await old.CountAsync("mpaudit.quarantine"), await old.CountAsync("mpaudit.legal_holds")));
+        Assert.True(PayloadHash.IsValid(JsonSerializer.Deserialize<AuditEvent>(await old.ScalarAsync<string>("SELECT event::text FROM mpaudit.events WHERE entity_id = 'first'"))!));
+        if (from < 4) return;
+        await old.UntilAsync("mpaudit.producers WHERE missing_events = 1 AND missing_digests = 1", 1);
+        await old.SendAsync(lost);
+        await old.SendAsync(old.Digest(1));
+        await old.UntilAsync("mpaudit.producers WHERE missing_events = 0 AND missing_digests = 0 AND received_through = 3", 1);
+    }
+
     /// <summary>
     /// Months begin at midnight UTC, whatever the time zone of the session, and events that need the same missing
     /// partitions at the same moment do not fail each other.
@@ -409,6 +468,7 @@ public sealed class CollectorOptionsTests
         Refused<ArgumentException>(o => o.ConnectionString = " ");
         Refused<ArgumentException>(o => o.SingleTenantId = "");
         Refused<ArgumentException>(o => o.AddProducer("orders", []));
+        Refused<ArgumentException>(o => o.AddProducer("mp-audit", ["LegalHold"]));
         Refused<ArgumentException>(o => o.RetentionClasses.Add("Standard"));
         Refused<ArgumentException>(o => o.RetentionClasses.Add("a" + new string('b', 40)));
         Refused<InvalidOperationException>(o => o.RetentionClasses.Clear());

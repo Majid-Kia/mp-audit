@@ -40,12 +40,18 @@ public sealed class Order
     public string Status { get; set; } = "";
 }
 
-public sealed class OrdersContext(DbContextOptions<OrdersContext> options, TimeProvider clock) : MPCoreDbContext(options, clock)
+public class OrdersContext : MPCoreDbContext
 {
+    public OrdersContext(DbContextOptions<OrdersContext> options, TimeProvider clock) : base(options, clock) { }
+    protected OrdersContext(DbContextOptions options, TimeProvider clock) : base(options, clock) { }
+
+    protected virtual bool WithDigests => true;
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         modelBuilder.Entity<Order>().ToTable("orders");
         modelBuilder.ApplyMPCoreAudit(AuditTableShape.Collected);
+        if (WithDigests) modelBuilder.ApplyMPAuditPublishing();
     }
 }
 
@@ -54,13 +60,13 @@ internal sealed class Actor : ICurrentActorAccessor
     public CurrentActor Current { get; } = new CurrentActorBuilder(ActorKind.User) { SubjectId = "s-1", UserName = "ayse.yilmaz", ClientId = "web" }.Build();
 }
 
-public sealed record PlaceOrder(string Id, bool Fail = false);
+public sealed record PlaceOrder(string Id, bool Fail = false, string Status = "placed");
 
 public static class PlaceOrderHandler
 {
     public static async Task Handle(PlaceOrder command, OrdersContext context, IBusinessAuditRecorder audit, CancellationToken cancellationToken)
     {
-        context.Add(new Order { Id = command.Id, Status = "placed" });
+        context.Add(new Order { Id = command.Id, Status = command.Status });
         await audit.RecordAsync("Orders", "order.place", nameof(Order), command.Id, cancellationToken: cancellationToken);
         if (!command.Fail) return;
         await context.SaveChangesAsync(cancellationToken);
@@ -68,7 +74,13 @@ public static class PlaceOrderHandler
     }
 }
 
-public enum RouteKind { Durable, NotDurable, None }
+/// <summary>A context whose owner forgot the table of the relay.</summary>
+public sealed class ForgetfulContext(DbContextOptions<ForgetfulContext> options, TimeProvider clock) : OrdersContext(options, clock)
+{
+    protected override bool WithDigests => false;
+}
+
+public enum RouteKind { Durable, NotDurable, None, EventsOnly, NoAnswers }
 
 /// <summary>One service of a product, wired as a product wires it, with a database and a topic of its own.</summary>
 public sealed class Service : IAsyncDisposable
@@ -82,6 +94,9 @@ public sealed class Service : IAsyncDisposable
 
     public string Product { get; }
     public string Name { get; }
+    public ILoggerProvider? Logs { get; set; }
+    public TimeSpan DigestInterval { get; set; } = TimeSpan.FromMinutes(5);
+    public Action<AuditPublishingOptions>? Configure { get; set; }
     public string Topic => AuditContract.EventsDestination(Product, Name);
     public string Connection => new NpgsqlConnectionStringBuilder(Postgres) { Database = Name.Replace('-', '_') }.ConnectionString;
 
@@ -94,10 +109,10 @@ public sealed class Service : IAsyncDisposable
         return service;
     }
 
-    public async Task<IHost> StartAsync(string? kafka = null, bool relay = true, RouteKind route = RouteKind.Durable, bool collected = true, DurabilityMode mode = DurabilityMode.Solo)
+    public async Task<IHost> StartAsync(string? kafka = null, bool relay = true, RouteKind route = RouteKind.Durable, bool collected = true, DurabilityMode mode = DurabilityMode.Solo, Action<IServiceCollection>? configure = null)
     {
         var host = Host.CreateDefaultBuilder()
-            .ConfigureLogging(static logging => logging.ClearProviders())
+            .ConfigureLogging(logging => { logging.ClearProviders(); if (Logs is not null) logging.AddProvider(Logs); })
             .UseMPCoreWolverine<OrdersContext>(
                 new WolverineFoundationOptions { ServiceName = Name, PersistenceConnectionString = Connection, PersistenceSchemaName = "wolverine", ApplicationAssembly = typeof(Service).Assembly },
                 options =>
@@ -106,8 +121,12 @@ public sealed class Service : IAsyncDisposable
                     options.UseMPCoreKafka(new KafkaTransportOptions { BootstrapServers = kafka ?? Kafka!, AutoProvision = kafka is null });
                     if (route == RouteKind.None) return;
                     var topic = options.PublishMessage<AuditEvent>().ToKafkaTopic(Topic);
-                    if (route == RouteKind.Durable) topic.UseDurableOutbox();
-                    else topic.BufferedInMemory();
+                    if (route == RouteKind.NotDurable) topic.BufferedInMemory();
+                    else topic.UseDurableOutbox();
+                    if (route != RouteKind.EventsOnly) options.PublishMessage<AuditDigest>().ToKafkaTopic(Topic);
+                    // A backend with the collector writes to this topic. That does not mean that it reads it.
+                    if (route == RouteKind.NoAnswers) options.PublishMessage<AuditReceipt>().ToKafkaTopic(AuditContract.ReceiptsDestination(Product));
+                    else options.ListenToKafkaTopic(AuditContract.ReceiptsDestination(Product));
                 })
             .ConfigureServices(services =>
             {
@@ -119,13 +138,17 @@ public sealed class Service : IAsyncDisposable
                 else services.AddMPCoreAudit<OrdersContext>(Policy);
                 if (relay)
                 {
-                    services.AddMPAuditPublishing(audit =>
+                    services.AddMPAuditPublishing<OrdersContext>(audit =>
                     {
                         (audit.Product, audit.Producer) = (Product, Name);
                         audit.BatchSize = 20;
                         audit.PollInterval = audit.RetryDelay = TimeSpan.FromMilliseconds(100);
+                        audit.DigestInterval = DigestInterval;
+                        Configure?.Invoke(audit);
                     });
                 }
+
+                configure?.Invoke(services);
             })
             .Build();
         _hosts.Add(host);
@@ -140,9 +163,14 @@ public sealed class Service : IAsyncDisposable
     }
 
     /// <summary>
-    /// Everything on the topic, once <paramref name="count"/> messages are there and none has followed for a second.
+    /// Every event on the topic, once <paramref name="count"/> are there and no message has followed for a second.
     /// </summary>
-    public List<(string? Key, string Value)> Received(int count)
+    public List<(string? Key, string Value)> Received(int count) => Consume(count).Events;
+
+    /// <summary>Every digest on the topic, in the order of their numbers, once <paramref name="events"/> events are there.</summary>
+    public List<AuditDigest> Digests(int events) => [.. Consume(events).Digests.OrderBy(digest => digest.Data.Number)];
+
+    private (List<(string? Key, string Value)> Events, List<AuditDigest> Digests) Consume(int count)
     {
         using var consumer = new ConsumerBuilder<string?, string>(new ConsumerConfig
         {
@@ -150,17 +178,19 @@ public sealed class Service : IAsyncDisposable
         }).SetErrorHandler(static (_, _) => { }).Build();
         consumer.Assign(new TopicPartitionOffset(Topic, 0, Offset.Beginning));
         List<(string?, string)> messages = [];
+        List<AuditDigest> digests = [];
         var deadline = DateTime.UtcNow.AddSeconds(30);
         while (DateTime.UtcNow < deadline)
         {
             ConsumeResult<string?, string>? result;
             try { result = consumer.Consume(TimeSpan.FromSeconds(1)); }
             catch (ConsumeException) { continue; }
-            if (result?.Message is { } message) messages.Add((message.Key, message.Value));
+            if (result?.Message is { } message && message.Value.Contains(AuditContract.DigestSchema)) digests.Add(JsonSerializer.Deserialize<AuditDigest>(message.Value)!);
+            else if (result?.Message is { } other) messages.Add((other.Key, other.Value));
             else if (messages.Count >= count) break;
         }
 
-        return messages;
+        return (messages, digests);
     }
 
     public static AuditEvent Event(string json) => JsonSerializer.Deserialize<AuditEvent>(json)!;
@@ -175,9 +205,9 @@ public sealed class Service : IAsyncDisposable
         return (long)(await command.ExecuteScalarAsync())!;
     }
 
-    public async Task UntilAsync(string from, long count)
+    public async Task UntilAsync(string from, long count, int seconds = 20)
     {
-        var deadline = DateTime.UtcNow.AddSeconds(20);
+        var deadline = DateTime.UtcNow.AddSeconds(seconds);
         long found;
         while ((found = await CountAsync(from)) != count)
         {

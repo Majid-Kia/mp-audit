@@ -28,6 +28,15 @@ public sealed class AuditCollectorOptions
     /// <summary>How long the collector waits before it tries again, when the audit database does not answer.</summary>
     public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(1);
 
+    /// <summary>
+    /// After how long something is called missing: an event or a digest that another digest speaks of, or any word from a
+    /// producer. Keep it well above the <c>DigestInterval</c> of the services and the usual delay of the broker.
+    /// </summary>
+    public TimeSpan MissingAfter { get; set; } = TimeSpan.FromMinutes(15);
+
+    /// <summary>How often the collector looks for what is missing.</summary>
+    public TimeSpan CheckInterval { get; set; } = TimeSpan.FromMinutes(1);
+
     /// <summary>The registered producers.</summary>
     public IReadOnlyCollection<AuditProducer> Producers => _producers.Values;
 
@@ -38,6 +47,8 @@ public sealed class AuditCollectorOptions
     public AuditCollectorOptions AddProducer(string name, IEnumerable<string> entityTypes, bool mayUsePlatformScope = false)
     {
         ArgumentNullException.ThrowIfNull(entityTypes);
+        // Its events are written by this package itself, together with the legal hold they are about.
+        if (name == AuditHolds.Producer) throw new ArgumentException($"'{name}' is the name MP Audit uses for its own events.", nameof(name));
         if (!_producers.TryAdd(AuditContract.Key(name), new AuditProducer(name, entityTypes.ToHashSet(StringComparer.Ordinal), mayUsePlatformScope)))
         {
             throw new ArgumentException($"The producer '{name}' is registered twice.", nameof(name));
@@ -58,6 +69,8 @@ public sealed class AuditCollectorOptions
         _ = AuditContract.Key(Product);
         ArgumentException.ThrowIfNullOrWhiteSpace(ConnectionString);
         ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(RetryDelay, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(MissingAfter, TimeSpan.Zero);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(CheckInterval, TimeSpan.Zero);
         if (SingleTenantId is { Length: 0 }) throw new ArgumentException("SingleTenantId is empty. Leave it null to accept any tenant.");
         if (_producers.Count == 0) throw new InvalidOperationException("The audit collector has no producer: call AddProducer for each service.");
         if (RetentionClasses.Count == 0) throw new InvalidOperationException("The audit collector has no retention class.");

@@ -6,7 +6,7 @@ namespace MPAudit.Collector;
 /// <summary>Why a message was not accepted. The values are stored in the quarantine.</summary>
 public static class QuarantineReasons
 {
-    /// <summary>Not an event of the contract.</summary>
+    /// <summary>Not an event or a digest of the contract.</summary>
     public const string Malformed = "malformed";
     /// <summary>A version of the contract this package does not know.</summary>
     public const string UnsupportedContract = "unsupported-contract";
@@ -51,8 +51,8 @@ internal sealed class AuditGate
         _producers = options.Producers.ToDictionary(options.DestinationOf, StringComparer.Ordinal);
     }
 
-    /// <summary>The accepted event, or the reason it is refused and, for the operator, a detail.</summary>
-    public (AcceptedEvent? Accepted, string? Reason, string? Detail) Check(ReceivedAuditMessage message)
+    /// <summary>The accepted event or digest, or the reason it is refused and, for the operator, a detail.</summary>
+    public (Accepted? Accepted, string? Reason, string? Detail) Check(ReceivedAuditMessage message)
     {
         AuditEvent auditEvent;
         Guid id;
@@ -66,6 +66,7 @@ internal sealed class AuditGate
                     return Refuse(QuarantineReasons.Malformed, "no dataschema");
                 }
 
+                if (schema.GetString() == AuditContract.DigestSchema) return CheckDigest(message);
                 if (schema.GetString() != AuditContract.Schema) return Refuse(QuarantineReasons.UnsupportedContract, schema.GetString());
             }
 
@@ -80,8 +81,7 @@ internal sealed class AuditGate
         }
 
         var data = auditEvent.Data;
-        if (!_producers.TryGetValue(message.Destination, out var producer) || data.Producer != producer.Name || data.Product != _options.Product
-            || auditEvent.Source != AuditContract.SourceOf(_options.Product, producer.Name))
+        if (SenderOf(message, auditEvent.Source) is not { } producer || data.Producer != producer.Name || data.Product != _options.Product)
         {
             return Refuse(QuarantineReasons.WrongProducer, auditEvent.Source);
         }
@@ -103,6 +103,27 @@ internal sealed class AuditGate
         if (!_options.RetentionClasses.Contains(data.RetentionClass)) return Refuse(QuarantineReasons.UnknownRetentionClass, data.RetentionClass);
         if (auditEvent.Time < Earliest || auditEvent.Time > _clock.GetUtcNow().AddDays(1)) return Refuse(QuarantineReasons.InvalidTime, auditEvent.Time.ToString("O"));
         return (new AcceptedEvent(id, scope, auditEvent), null, null);
+    }
+
+    /// <summary>The producer whose destination the message came through, or null when the message names another source.</summary>
+    private AuditProducer? SenderOf(ReceivedAuditMessage message, string? source) =>
+        _producers.TryGetValue(message.Destination, out var producer) && source == AuditContract.SourceOf(_options.Product, producer.Name) ? producer : null;
+
+    private (Accepted?, string?, string?) CheckDigest(ReceivedAuditMessage message)
+    {
+        var digest = JsonSerializer.Deserialize<AuditDigest>(message.Body, Strict)!;
+        if (digest is not { SpecVersion: "1.0", Type: AuditContract.DigestType, Data: { Number: > 0 and < long.MaxValue, Events: { } events } }) return Refuse(QuarantineReasons.Malformed, "digest");
+        if (!Guid.TryParseExact(digest.Id, "D", out var id)) return Refuse(QuarantineReasons.Malformed, "id");
+        var ids = new Guid[events.Count];
+        var hashes = new string[events.Count];
+        var i = 0;
+        foreach (var (eventId, hash) in events)
+        {
+            if (!Guid.TryParseExact(eventId, "D", out ids[i]) || string.IsNullOrEmpty(hash)) return Refuse(QuarantineReasons.Malformed, "events");
+            hashes[i++] = hash;
+        }
+
+        return SenderOf(message, digest.Source) is null ? Refuse(QuarantineReasons.WrongProducer, digest.Source) : (new AcceptedDigest(id, digest.Source, digest.Data.Number, digest.Time, ids, hashes), null, null);
     }
 
     /// <summary>
@@ -127,8 +148,14 @@ internal sealed class AuditGate
         return data.Changes is null || data.Access is null || data.Metadata is null ? "changes, access or metadata" : null;
     }
 
-    private static (AcceptedEvent?, string?, string?) Refuse(string reason, string? detail) => (null, reason, detail);
+    private static (Accepted?, string?, string?) Refuse(string reason, string? detail) => (null, reason, detail);
 }
 
-/// <summary>An event that passed every check.</summary>
-internal sealed record AcceptedEvent(Guid Id, string Scope, AuditEvent Event);
+/// <summary>A message that passed every check.</summary>
+internal abstract record Accepted(Guid Id);
+
+/// <summary>An event.</summary>
+internal sealed record AcceptedEvent(Guid Id, string Scope, AuditEvent Event) : Accepted(Id);
+
+/// <summary>A digest. The hash of an event has the place of its id.</summary>
+internal sealed record AcceptedDigest(Guid Id, string Source, long Number, DateTimeOffset SentAt, Guid[] EventIds, string[] Hashes) : Accepted(Id);

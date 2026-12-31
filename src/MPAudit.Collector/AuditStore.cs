@@ -17,10 +17,18 @@ internal sealed class AuditStore(string connectionString) : IAsyncDisposable
     /// <summary>One transaction: the identity and the event, or neither.</summary>
     public async Task<StoreResult> StoreAsync(AcceptedEvent accepted, byte[] body, CancellationToken cancellationToken)
     {
-        var (auditEvent, data) = (accepted.Event, accepted.Event.Data);
-        var time = auditEvent.Time.ToUniversalTime();
         await using var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var result = await StoreAsync(connection, transaction, accepted, body, cancellationToken).ConfigureAwait(false);
+        if (result == StoreResult.Stored) await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return result;
+    }
+
+    /// <summary>Within a transaction of the caller, which commits it.</summary>
+    public static async Task<StoreResult> StoreAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, AcceptedEvent accepted, byte[] body, CancellationToken cancellationToken)
+    {
+        var (auditEvent, data) = (accepted.Event, accepted.Event.Data);
+        var time = auditEvent.Time.ToUniversalTime();
 
         // A second copy that arrives at the same moment waits here for the first one to commit or to fail.
         await using (var identity = new NpgsqlCommand("INSERT INTO mpaudit.identities (source, event_id, payload_hash, retention_class, event_time) VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING", connection, transaction)
@@ -62,9 +70,21 @@ internal sealed class AuditStore(string connectionString) : IAsyncDisposable
             await insert.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
-        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return StoreResult.Stored;
     }
+
+    /// <summary>Keeps a digest until the check has found everything it names. The same digest again adds nothing.</summary>
+    public async Task StoreAsync(AcceptedDigest digest, CancellationToken cancellationToken)
+    {
+        await using var command = _source.CreateCommand("INSERT INTO mpaudit.digests (source, id, number, sent_at, event_ids, payload_hashes) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (source, id) DO UPDATE SET confirmed = false");
+        command.Parameters.AddRange(new NpgsqlParameter[]
+        {
+            Text(digest.Source), new() { Value = digest.Id }, new() { Value = digest.Number }, new() { Value = digest.SentAt.ToUniversalTime() }, new() { Value = digest.EventIds }, new() { Value = digest.Hashes },
+        });
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    public ValueTask<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken) => _source.OpenConnectionAsync(cancellationToken);
 
     /// <summary>Keeps a refused message, byte for byte.</summary>
     public async Task QuarantineAsync(ReceivedAuditMessage message, string reason, string? detail, CancellationToken cancellationToken)
@@ -88,5 +108,5 @@ internal sealed class AuditStore(string connectionString) : IAsyncDisposable
 
     public ValueTask DisposeAsync() => _source.DisposeAsync();
 
-    private static NpgsqlParameter Text(string? value) => new() { Value = (object?)value ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text };
+    internal static NpgsqlParameter Text(string? value) => new() { Value = (object?)value ?? DBNull.Value, NpgsqlDbType = NpgsqlDbType.Text };
 }

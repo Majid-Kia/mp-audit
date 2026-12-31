@@ -12,7 +12,7 @@ internal static class AuditEventMapper
     public static AuditEvent Map(AuditEntry entry, string product, string producer)
     {
         var category = Category(entry.Category);
-        return PayloadHash.Seal(new AuditEvent
+        return PayloadHash.Seal(AuditEventSize.Fit(new AuditEvent
         {
             Id = Required(entry.EventId, nameof(entry.EventId)).ToString(),
             Source = AuditContract.SourceOf(product, producer),
@@ -41,7 +41,7 @@ internal static class AuditEventMapper
                 Position = entry.Position,
                 Metadata = entry.Metadata,
             },
-        });
+        }));
     }
 
     /// <summary>The user name stays in the service. For a system actor the same field names a process, not a person.</summary>

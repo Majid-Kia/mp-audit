@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mp-audit:schema:audit-digest:v1",
+  "title": "MP Audit digest, version 1",
+  "description": "What one producer handed over in one step. Sent to the same destination as the events.",
+  "type": "object",
+  "required": ["specversion", "id", "source", "type", "time", "dataschema", "data"],
+  "properties": {
+    "specversion": { "const": "1.0" },
+    "id": { "type": "string", "format": "uuid" },
+    "source": { "type": "string", "pattern": "^mp://[a-z][a-z0-9-]{0,62}/[a-z][a-z0-9-]{0,62}$" },
+    "type": { "const": "mp.audit.digest.v1" },
+    "time": { "type": "string", "format": "date-time" },
+    "datacontenttype": { "const": "application/json" },
+    "dataschema": { "const": "urn:mp-audit:schema:audit-digest:v1" },
+    "data": {
+      "type": "object",
+      "required": ["number", "events"],
+      "properties": {
+        "number": { "type": "integer", "minimum": 1, "description": "One more than the digest before. The first is 1." },
+        "events": {
+          "type": "object",
+          "description": "The payloadhash of each event, by its id. Empty when nothing was handed over.",
+          "propertyNames": { "format": "uuid" },
+          "additionalProperties": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      }
+    }
+  }
+}

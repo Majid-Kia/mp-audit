@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using MPAudit.Collector;
 using MPAudit.Contracts;
 using Npgsql;
 using NpgsqlTypes;
@@ -15,16 +16,26 @@ internal sealed record AuditView(string[] Scopes, IReadOnlyList<(AuditDimension 
 /// <summary>Reads the audit database. Every query goes through <see cref="OpenAsync"/>, which names the scopes to PostgreSQL.</summary>
 internal sealed class AuditReader(AuditApiOptions options) : IAsyncDisposable
 {
-    /// <summary>The schema of the audit database that has the row-level security and the indexes used here.</summary>
-    public const int RequiredSchema = 2;
+    /// <summary>The schema of the audit database that has everything used here.</summary>
+    public const int RequiredSchema = 6;
 
+    private static readonly UTF8Encoding Exact = new(false, throwOnInvalidBytes: true);
     private readonly NpgsqlDataSource _source = NpgsqlDataSource.Create(options.ConnectionString);
 
     public async Task<AuditSearchPage> SearchAsync(AuditView view, AuditFilter filter, int limit, SearchPlace? after, CancellationToken cancellationToken)
     {
-        var sql = new Query("SELECT stored_at, event::text, event_time, source, event_id FROM mpaudit.events WHERE ").Where(view, filter);
-        if (after is not null) sql.Add($" AND (event_time, source, event_id) < ({sql.Value(after.Time)}, {sql.Value(after.Source)}, {sql.Value(after.Id)})");
-        sql.Add($" ORDER BY event_time DESC, source DESC, event_id DESC LIMIT {limit + 1}");
+        // One query for each scope, and the newest of their results. PostgreSQL reads the index in the order of time only
+        // within one scope; for several at once it would read and sort every event of the caller for each page.
+        var newest = $" ORDER BY event_time DESC, source DESC, event_id DESC LIMIT {limit + 1}";
+        var sql = new Query("SELECT stored_at, event::text, event_time, source, event_id FROM (");
+        foreach (var scope in view.Scopes)
+        {
+            sql.Add(scope == view.Scopes[0] ? "(" : " UNION ALL (").Add("SELECT stored_at, event, event_time, source, event_id FROM mpaudit.events WHERE ").Where(view with { Scopes = [scope] }, filter);
+            if (after is not null) sql.Add($" AND (event_time, source, event_id) < ({sql.Value(after.Time)}, {sql.Value(after.Source)}, {sql.Value(after.Id)})");
+            sql.Add(newest).Add(")");
+        }
+
+        sql.Add(") found").Add(newest);
 
         List<AuditSearchItem> items = [];
         SearchPlace? last = null;
@@ -78,6 +89,96 @@ internal sealed class AuditReader(AuditApiOptions options) : IAsyncDisposable
         return new(items, null);
     }
 
+    /// <summary>How many events a caller may see of those a filter finds.</summary>
+    public async Task<long> CountAsync(AuditView view, AuditFilter filter, CancellationToken cancellationToken)
+    {
+        await using var session = await OpenAsync(view, options.QueryTimeout, cancellationToken).ConfigureAwait(false);
+        await using var command = new Query("SELECT count(*) FROM mpaudit.events WHERE ").Where(view, filter).On(session);
+        return (long)(await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+    }
+
+    /// <summary>Refused messages, newest first, without their content.</summary>
+    public async Task<AuditQuarantinePage> QuarantineAsync(string? destination, string? reason, DateTimeOffset? from, DateTimeOffset? to, long? before, int limit, CancellationToken cancellationToken)
+    {
+        var sql = new Query("SELECT id, destination, reason, detail, received_at, octet_length(body) FROM mpaudit.quarantine WHERE true");
+        if (destination is not null) sql.Add($" AND destination = {sql.Value(destination)}");
+        if (reason is not null) sql.Add($" AND reason = {sql.Value(reason)}");
+        if (from is { } start) sql.Add($" AND received_at >= {sql.Value(start)}");
+        if (to is { } end) sql.Add($" AND received_at < {sql.Value(end)}");
+        if (before is { } last) sql.Add($" AND id < {sql.Value(last)}");
+        sql.Add($" ORDER BY id DESC LIMIT {limit + 1}");
+        List<AuditQuarantineItem> items = [];
+        await using var session = await OpenQuarantineAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = sql.On(session);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            if (items.Count == limit) return new(items, items[^1].Id.ToString(CultureInfo.InvariantCulture));
+            items.Add(new(reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetFieldValue<DateTimeOffset>(4), reader.GetInt32(5)));
+        }
+
+        return new(items, null);
+    }
+
+    /// <summary>One refused message with its content, or null.</summary>
+    public async Task<AuditQuarantineItem?> QuarantinedAsync(long id, CancellationToken cancellationToken)
+    {
+        var sql = new Query("SELECT id, destination, reason, detail, received_at, body FROM mpaudit.quarantine WHERE id = ");
+        sql.Add(sql.Value(id));
+        await using var session = await OpenQuarantineAsync(cancellationToken).ConfigureAwait(false);
+        await using var command = sql.On(session);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false)) return null;
+        var body = reader.GetFieldValue<byte[]>(5);
+        string? text = null;
+        try
+        {
+            text = Exact.GetString(body);
+        }
+        catch (DecoderFallbackException)
+        {
+            // Not text. The bytes are shown as they are.
+        }
+
+        return new(reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetFieldValue<DateTimeOffset>(4), body.Length,
+            text, text is null ? Convert.ToBase64String(body) : null);
+    }
+
+    /// <summary>What the collector found out about each producer.</summary>
+    public async Task<AuditCompleteness> CompletenessAsync(CancellationToken cancellationToken)
+    {
+        var sql = new Query("""
+            SELECT p.source, valid_until IS NOT NULL AND now() < valid_until AND NOT silent AND missing_events = 0 AND missing_digests = 0, checked_at, last_digest_at, silent, missing_events, missing_digests,
+                m.number, m.through, m.sent_at, m.missing
+            FROM mpaudit.producers p LEFT JOIN LATERAL (
+                SELECT number, NULL::bigint AS through, sent_at, missing FROM mpaudit.digests d WHERE d.source = p.source AND overdue
+                UNION ALL SELECT number, nullif(through, number), NULL, NULL FROM mpaudit.missing_digests d WHERE d.source = p.source
+                ORDER BY number LIMIT 100) m ON true
+            ORDER BY p.source, m.number
+            """);
+        List<AuditProducerCompleteness> producers = [];
+        List<AuditMissingDigest> missing = [];
+        await using var session = await OpenAsync(new([], []), options.QueryTimeout, cancellationToken).ConfigureAwait(false);
+        await using var command = sql.On(session);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+        while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+        {
+            var source = reader.GetString(0);
+            var name = source[(source.LastIndexOf('/') + 1)..];
+            if (producers.Count == 0 || producers[^1].Producer != name)
+            {
+                missing = [];
+                producers.Add(new(name, reader.GetBoolean(1), Moment(2), Moment(3), reader.GetBoolean(4), reader.GetInt64(5), reader.GetInt64(6), missing));
+            }
+
+            if (!reader.IsDBNull(7)) missing.Add(new(reader.GetInt64(7), reader.IsDBNull(8) ? null : reader.GetInt64(8), Moment(9), reader.IsDBNull(10) ? null : reader.GetFieldValue<Guid[]>(10)));
+        }
+
+        return new(producers.Count > 0 && producers.TrueForAll(producer => producer.Complete), producers);
+
+        DateTimeOffset? Moment(int column) => reader.IsDBNull(column) ? null : reader.GetFieldValue<DateTimeOffset>(column);
+    }
+
     /// <summary>
     /// Opens an export on one snapshot, so that the count and the events agree. Null when it would hold too many events.
     /// </summary>
@@ -124,7 +225,19 @@ internal sealed class AuditReader(AuditApiOptions options) : IAsyncDisposable
 
     public ValueTask DisposeAsync() => _source.DisposeAsync();
 
-    private async Task<Session> OpenAsync(AuditView view, TimeSpan timeout, CancellationToken cancellationToken)
+    /// <summary>Says to PostgreSQL that this transaction is about the quarantine. It names no scope, so it sees no event.</summary>
+    private async Task<Session> OpenQuarantineAsync(CancellationToken cancellationToken)
+    {
+        var session = await OpenAsync(new([], []), options.QueryTimeout, cancellationToken).ConfigureAwait(false);
+        await using var command = new Query("SELECT set_config('mpaudit.quarantine', 'on', true)").On(session);
+        await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        return session;
+    }
+
+    private Task<Session> OpenAsync(AuditView view, TimeSpan timeout, CancellationToken cancellationToken) =>
+        AuditConnections.BeginAsync(_source, () => BeginAsync(view, timeout, cancellationToken));
+
+    private async Task<Session> BeginAsync(AuditView view, TimeSpan timeout, CancellationToken cancellationToken)
     {
         var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -210,7 +323,7 @@ internal sealed class AuditReader(AuditApiOptions options) : IAsyncDisposable
         /// <summary>The checks of HLD 12.2 in the query itself. PostgreSQL checks the scope once more.</summary>
         public Query Where(AuditView view, AuditFilter filter)
         {
-            Add($"scope = ANY ({Value(view.Scopes)})");
+            Add(view.Scopes is [var scope] ? $"scope = {Value(scope)}" : $"scope = ANY ({Value(view.Scopes)})");
             foreach (var (dimension, values) in view.Dimensions)
             {
                 var stored = $"(event -> 'data' -> 'access' ->> {Value(dimension.Name)})";
@@ -220,6 +333,7 @@ internal sealed class AuditReader(AuditApiOptions options) : IAsyncDisposable
             if (filter.From is { } from) Add($" AND event_time >= {Value(from)}");
             if (filter.To is { } to) Add($" AND event_time < {Value(to)}");
             foreach (var (column, value) in filter.Equal) Add($" AND {column} = {Value(value)}");
+            if (filter.Hold is { } hold) Add($" AND ({hold.Selector.ToSql(hold.Scope, Value)})");
             return this;
         }
 

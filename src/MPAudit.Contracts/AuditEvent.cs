@@ -75,6 +75,11 @@ public sealed record AuditEventData
     [JsonPropertyName("position"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Position { get; init; }
     /// <summary>Context the product recorded, such as the attempt that links the start of a read with its end.</summary>
     [JsonPropertyName("metadata")] public IReadOnlyDictionary<string, string> Metadata { get; init; } = new Dictionary<string, string>();
+    /// <summary>
+    /// True when the record was too large for one message, so the service cut its long texts. A text that was cut ends
+    /// with its real length. The whole record is only in the service.
+    /// </summary>
+    [JsonPropertyName("shortened"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] public bool Shortened { get; init; }
     /// <summary>Members this version of the package does not know.</summary>
     [JsonExtensionData] public Dictionary<string, JsonElement>? Unknown { get; init; }
 }

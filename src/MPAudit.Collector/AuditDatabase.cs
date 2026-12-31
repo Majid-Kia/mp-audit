@@ -22,15 +22,19 @@ public static class AuditDatabase
     /// <param name="connectionString">The audit database, with a user that may change its schema.</param>
     /// <param name="collectorRole">
     /// The existing database user of the running collector. It gets the right to add events and none to change or
-    /// delete one. Null when the product grants the rights itself.
+    /// delete one, and keeps the record of what is missing. Null when the product grants the rights itself.
     /// </param>
     /// <param name="readerRole">
     /// The existing database user of the running search. It gets the right to read events, of the scopes a query
-    /// names, and no other. Null when the product grants the rights itself.
+    /// names, the quarantine, and what is missing, and no other. Null when the product grants the rights itself.
+    /// </param>
+    /// <param name="holdRole">
+    /// The existing database user that keeps the legal holds. It gets the right to add and decide holds, and to
+    /// add the event of each step. Null without legal holds.
     /// </param>
     /// <param name="cancellationToken">Cancels the migration; nothing is then changed.</param>
     /// <returns>How many migrations were applied.</returns>
-    public static async Task<int> MigrateAsync(string connectionString, string? collectorRole = null, string? readerRole = null, CancellationToken cancellationToken = default)
+    public static async Task<int> MigrateAsync(string connectionString, string? collectorRole = null, string? readerRole = null, string? holdRole = null, CancellationToken cancellationToken = default)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -58,6 +62,7 @@ public static class AuditDatabase
                 GRANT SELECT ON mpaudit.schema_versions TO {role};
                 GRANT SELECT, INSERT ON mpaudit.identities TO {role};
                 GRANT INSERT ON mpaudit.events, mpaudit.quarantine TO {role};
+                GRANT SELECT, INSERT, UPDATE, DELETE ON mpaudit.producers, mpaudit.digests, mpaudit.missing_digests TO {role};
                 GRANT EXECUTE ON FUNCTION mpaudit.ensure_partition(text, timestamptz) TO {role};
                 """).ConfigureAwait(false);
         }
@@ -67,7 +72,22 @@ public static class AuditDatabase
             var role = new NpgsqlCommandBuilder().QuoteIdentifier(readerRole);
             await RunAsync($"""
                 GRANT USAGE ON SCHEMA mpaudit TO {role};
-                GRANT SELECT ON mpaudit.schema_versions, mpaudit.events TO {role};
+                GRANT SELECT ON mpaudit.schema_versions, mpaudit.events, mpaudit.quarantine, mpaudit.producers, mpaudit.digests, mpaudit.missing_digests TO {role};
+                """).ConfigureAwait(false);
+        }
+
+        if (holdRole is not null)
+        {
+            var role = new NpgsqlCommandBuilder().QuoteIdentifier(holdRole);
+            // A step may be decided once and never rewritten: of a hold and of a request only these columns change.
+            await RunAsync($"""
+                GRANT USAGE ON SCHEMA mpaudit TO {role};
+                GRANT SELECT ON mpaudit.schema_versions TO {role};
+                GRANT SELECT, INSERT ON mpaudit.legal_holds, mpaudit.legal_hold_requests, mpaudit.identities TO {role};
+                GRANT INSERT ON mpaudit.events TO {role};
+                GRANT UPDATE (state, version, selector, released_at) ON mpaudit.legal_holds TO {role};
+                GRANT UPDATE (decision, decided_by, decided_at, note) ON mpaudit.legal_hold_requests TO {role};
+                GRANT EXECUTE ON FUNCTION mpaudit.ensure_partition(text, timestamptz) TO {role};
                 """).ConfigureAwait(false);
         }
 

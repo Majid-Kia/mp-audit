@@ -1,4 +1,3 @@
-using System.Data.Common;
 using System.Diagnostics.Metrics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -14,6 +13,15 @@ using Wolverine.Runtime.Routing;
 
 namespace MPAudit.Publishing;
 
+internal static class RelayMetrics
+{
+    private static readonly Meter Meter = new("MPAudit.Publishing");
+    public static readonly Counter<long> Relayed = Meter.CreateCounter<long>("mpaudit.relay.records", description: "Audit records handed to the outbox.");
+    public static readonly Counter<long> Shortened = Meter.CreateCounter<long>("mpaudit.relay.shortened", description: "Audit events whose long texts were cut, because they were too large for one message.");
+    public static readonly Counter<long> Failures = Meter.CreateCounter<long>("mpaudit.relay.failures", description: "Attempts of the relay that failed. The records stay and are tried again.");
+    public static readonly Counter<long> Removed = Meter.CreateCounter<long>("mpaudit.relay.removed", description: "Audit records deleted in this service, because the audit log has them.");
+}
+
 /// <summary>
 /// Moves the committed audit records of this service into Wolverine's durable outbox. The sent mark and the outgoing
 /// message commit in one transaction, so a crash leaves both or neither. Any number of replicas may run it.
@@ -22,12 +30,10 @@ namespace MPAudit.Publishing;
 /// It starts after every other hosted service, because only then does Wolverine know its routes, and stops before
 /// them, so that Wolverine is still there for the last batch.
 /// </remarks>
-internal sealed class AuditRelay(AuditPublishingOptions options, IServiceScopeFactory scopes, IWolverineRuntime runtime, ILogger<AuditRelay> logger)
+internal sealed class AuditRelay<TContext>(AuditPublishingOptions options, AuditDigests<TContext> digests, AuditOutbox sending, IServiceScopeFactory scopes, IWolverineRuntime runtime, ILogger<AuditRelay<TContext>> logger)
     : IHostedLifecycleService, IDisposable
+    where TContext : DbContext
 {
-    private static readonly Meter Meter = new("MPAudit.Publishing");
-    private static readonly Counter<long> Relayed = Meter.CreateCounter<long>("mpaudit.relay.records", description: "Audit records handed to the outbox.");
-    private static readonly Counter<long> Failures = Meter.CreateCounter<long>("mpaudit.relay.failures", description: "Attempts of the relay that failed. The records stay and are tried again.");
     private readonly CancellationTokenSource _stopping = new();
     private Task _loop = Task.CompletedTask;
 
@@ -62,19 +68,37 @@ internal sealed class AuditRelay(AuditPublishingOptions options, IServiceScopeFa
             {
                 throw new InvalidOperationException("MP Audit has no records to send: call AddMPCoreAudit with AuditCaptureOptions.");
             }
+
+            if (scope.ServiceProvider.GetRequiredService<TContext>().Model.FindEntityType(typeof(AuditSentDigest)) is null)
+            {
+                throw new InvalidOperationException($"{typeof(TContext).Name} has no table for what MP Audit has sent: call ApplyMPAuditPublishing in its OnModelCreating and add a migration.");
+            }
         }
 
-        var routes = runtime.RoutingFor(typeof(AuditEvent)).Routes;
+        _ = AuditOutbox.TableOf(runtime);
+        CheckRoute(typeof(AuditEvent));
+        CheckRoute(typeof(AuditDigest));
+        // By containing: a broker without topics needs one queue for each service.
+        var receipts = AuditContract.ReceiptsDestination(options.Product);
+        if (!runtime.Options.Transports.AllEndpoints().Any(endpoint => endpoint.IsListener && endpoint.Uri.AbsolutePath.Contains(receipts, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"MP Audit does not hear what the audit log answers, so it could never send lost records again or delete confirmed ones: listen to '{receipts}'.");
+        }
+    }
+
+    private void CheckRoute(Type message)
+    {
+        var routes = runtime.RoutingFor(message).Routes;
         if (routes.Length == 0)
         {
-            throw new InvalidOperationException($"MP Audit has nowhere to send its events: add a route for {nameof(AuditEvent)} to '{options.Destination}' and make it durable with UseDurableOutbox().");
+            throw new InvalidOperationException($"MP Audit has nowhere to send its messages: add a route for {message.Name} to '{options.Destination}' and make it durable with UseDurableOutbox().");
         }
 
         foreach (var route in routes)
         {
             if (route is not MessageRoute { Sender.Endpoint.Mode: EndpointMode.Durable })
             {
-                throw new InvalidOperationException($"The route of {nameof(AuditEvent)} is not durable, so audit events could be lost: {route}. Add UseDurableOutbox() to it.");
+                throw new InvalidOperationException($"The route of {message.Name} is not durable, so audit events could be lost: {route}. Add UseDurableOutbox() to it.");
             }
         }
     }
@@ -86,13 +110,17 @@ internal sealed class AuditRelay(AuditPublishingOptions options, IServiceScopeFa
             var wait = options.PollInterval;
             try
             {
-                var moved = await MoveAsync(_stopping.Token).ConfigureAwait(false);
+                var room = await HasRoomAsync(_stopping.Token).ConfigureAwait(false);
+                var moved = room ? await MoveAsync(_stopping.Token).ConfigureAwait(false) : 0;
+                await digests.MaintainAsync(send: room, _stopping.Token).ConfigureAwait(false);
                 if (moved == options.BatchSize) continue;
+                if (!room && sending.IsMoving) wait = Shorter(wait, TimeSpan.FromMilliseconds(20));
+                if (moved == 0 && room) await digests.ReportNothingAsync(_stopping.Token).ConfigureAwait(false);
             }
             catch (Exception exception) when (!_stopping.IsCancellationRequested)
             {
-                Failures.Add(1);
-                logger.LogError(exception, "The audit relay failed. No record was marked sent; it tries again in {Delay}.", options.RetryDelay);
+                RelayMetrics.Failures.Add(1);
+                logger.LogError(exception, "The audit relay failed. What it could not hand over stays; it tries again in {Delay}.", options.RetryDelay);
                 wait = options.RetryDelay;
             }
             catch (Exception)
@@ -104,6 +132,17 @@ internal sealed class AuditRelay(AuditPublishingOptions options, IServiceScopeFa
         }
     }
 
+    private static TimeSpan Shorter(TimeSpan one, TimeSpan other) => one < other ? one : other;
+
+    private async Task<bool> HasRoomAsync(CancellationToken cancellationToken)
+    {
+        if (sending.IsEmpty) return true;
+        await using var scope = scopes.CreateAsyncScope();
+        await using var connection = RelayContext.ConnectionOf(scope.ServiceProvider.GetRequiredService<TContext>());
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        return await sending.HasRoomAsync(connection, cancellationToken).ConfigureAwait(false);
+    }
+
     internal async Task<int> MoveAsync(CancellationToken cancellationToken)
     {
         await using var scope = scopes.CreateAsyncScope();
@@ -111,31 +150,38 @@ internal sealed class AuditRelay(AuditPublishingOptions options, IServiceScopeFa
         DbContextOutbox? outbox = null;
         var moved = await unsent.HandOverAsync(options.BatchSize, async (entries, transaction, token) =>
         {
-            await using var context = new OutboxContext(transaction.Connection!);
+            await using var context = new RelayContext(transaction.Connection!);
             await context.Database.UseTransactionAsync(transaction, token).ConfigureAwait(false);
-            outbox = new DbContextOutbox(runtime, []);
-            outbox.Enroll(context);
+            outbox = digests.Outbox(context);
+            Dictionary<string, string> events = [];
             foreach (var entry in entries)
             {
                 // The events of one record keep one key, so a broker with partitions keeps them in one of them.
-                await outbox.PublishAsync(AuditEventMapper.Map(entry, options.Product, options.Producer),
-                    new DeliveryOptions { PartitionKey = $"{entry.EntityType}|{entry.EntityId}" }).ConfigureAwait(false);
+                var auditEvent = AuditEventMapper.Map(entry, options.Product, options.Producer);
+                await outbox.PublishAsync(auditEvent, new DeliveryOptions { PartitionKey = $"{entry.EntityType}|{entry.EntityId}" }).ConfigureAwait(false);
+                events.Add(auditEvent.Id, auditEvent.Hash!);
+                if (!auditEvent.Data.Shortened) continue;
+                RelayMetrics.Shortened.Add(1);
+                logger.LogWarning("Audit event {Id} about {EntityType} is too large for one message, so its long texts were cut. The whole record is only in this service.", auditEvent.Id, entry.EntityType);
             }
+
+            // A repeated record is named by the digest it was first sent with. In a new one it would keep that one open
+            // too, as long as the audit log refuses it.
+            Guid[] ids = [.. events.Keys.Select(Guid.Parse)];
+            var repeated = await context.Set<AuditRepeatedRecord>().Where(record => ids.Contains(record.EventId)).ToListAsync(token).ConfigureAwait(false);
+            context.RemoveRange(repeated);
+            foreach (var record in repeated) events.Remove(record.EventId.ToString());
+            await context.SaveChangesAsync(token).ConfigureAwait(false);
+            if (events.Count > 0) await digests.ReportAsync(context, outbox, events, token).ConfigureAwait(false);
         }, cancellationToken).ConfigureAwait(false);
 
         if (outbox is not null)
         {
-            Relayed.Add(moved);
+            RelayMetrics.Relayed.Add(moved);
             // Committed. Sending may begin; what is not sent now is sent from the outbox later.
-            await outbox.FlushOutgoingMessagesAsync().ConfigureAwait(false);
+            await sending.FlushAsync(outbox).ConfigureAwait(false);
         }
 
         return moved;
-    }
-
-    /// <summary>Maps nothing. It carries the transaction of the records to Wolverine's outbox.</summary>
-    private sealed class OutboxContext(DbConnection connection) : DbContext
-    {
-        protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) => optionsBuilder.UseNpgsql(connection);
     }
 }

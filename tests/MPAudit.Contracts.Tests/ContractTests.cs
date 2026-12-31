@@ -66,9 +66,15 @@ public sealed class ContractTests
     public void The_schema_names_exactly_the_members_the_types_write()
     {
         using var schema = JsonDocument.Parse(AuditContract.OpenSchema());
-        var written = JsonSerializer.SerializeToElement(PayloadHash.Seal(Full) with { Data = Full.Data with { Actor = new("system", "s", "c", "job") } });
+        var written = JsonSerializer.SerializeToElement(PayloadHash.Seal(Full) with { Data = Full.Data with { Actor = new("system", "s", "c", "job"), Shortened = true } });
         Compare(schema.RootElement, written, "$");
         Assert.Equal(AuditContract.Schema, schema.RootElement.GetProperty("$id").GetString());
+        using var digest = JsonDocument.Parse(AuditContract.OpenDigestSchema());
+        Compare(digest.RootElement, JsonSerializer.SerializeToElement(new AuditDigest { Id = "1", Source = "s", Time = default, Data = new(1, new Dictionary<string, string>()) }), "$");
+        using var receipt = JsonDocument.Parse(AuditContract.OpenReceiptSchema());
+        Compare(receipt.RootElement, JsonSerializer.SerializeToElement(new AuditReceipt { Id = "1", Source = "s", Time = default, Data = new("p", [], [new(1, 2)], new Dictionary<Guid, IReadOnlyList<Guid>>()) }), "$");
+        Assert.Equal((AuditContract.ReceiptSchema, AuditContract.ReceiptType), (receipt.RootElement.GetProperty("$id").GetString(), receipt.RootElement.GetProperty("properties").GetProperty("type").GetProperty("const").GetString()));
+        Assert.Equal((AuditContract.DigestSchema, AuditContract.DigestType), (digest.RootElement.GetProperty("$id").GetString(), digest.RootElement.GetProperty("properties").GetProperty("type").GetProperty("const").GetString()));
 
         static void Compare(JsonElement schema, JsonElement value, string path)
         {

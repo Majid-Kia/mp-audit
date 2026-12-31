@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:mp-audit:schema:audit-receipt:v1",
+  "title": "MP Audit receipt, version 1",
+  "description": "What the audit log answers to one producer: which digests are complete, and what is missing.",
+  "type": "object",
+  "required": ["specversion", "id", "source", "type", "time", "dataschema", "data"],
+  "properties": {
+    "specversion": { "const": "1.0" },
+    "id": { "type": "string", "format": "uuid" },
+    "source": { "type": "string", "pattern": "^mp://[a-z][a-z0-9-]{0,62}$" },
+    "type": { "const": "mp.audit.receipt.v1" },
+    "time": { "type": "string", "format": "date-time" },
+    "datacontenttype": { "const": "application/json" },
+    "dataschema": { "const": "urn:mp-audit:schema:audit-receipt:v1" },
+    "data": {
+      "type": "object",
+      "required": ["producer", "confirmed", "missingdigests", "missingevents"],
+      "properties": {
+        "producer": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,62}$", "description": "For whom it is." },
+        "confirmed": { "type": "array", "items": { "type": "string", "format": "uuid" }, "description": "Digests, by id, whose events are all stored." },
+        "missingdigests": {
+          "type": "array",
+          "description": "Digests to send again, with their events, by their numbers. Both ends are included.",
+          "items": {
+            "type": "object",
+            "required": ["first", "last"],
+            "properties": { "first": { "type": "integer", "minimum": 1 }, "last": { "type": "integer", "minimum": 1 } }
+          }
+        },
+        "missingevents": {
+          "type": "object",
+          "description": "Events to send again, by the id of the digest that names them.",
+          "propertyNames": { "format": "uuid" },
+          "additionalProperties": { "type": "array", "items": { "type": "string", "format": "uuid" } }
+        }
+      }
+    }
+  }
+}

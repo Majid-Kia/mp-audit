@@ -8,6 +8,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
+using MPAudit.Collector;
+using MPAudit.Contracts;
 using MPCore.Application.Results;
 using MPCore.Audit;
 using MPCore.Security;
@@ -21,7 +23,8 @@ namespace MPAudit.AspNetCore;
 /// <summary>Registration of the audit search.</summary>
 public static class AuditApiExtensions
 {
-    private static readonly AuditOperations[] Operations = [AuditOperations.Search, AuditOperations.History, AuditOperations.Export];
+    private static readonly AuditOperations[] Operations = [.. Enum.GetValues<AuditOperations>().Where(operation => operation != AuditOperations.None)];
+    private const string AnyHoldRole = "MPAudit.AnyHoldRole";
 
     /// <summary>
     /// Registers the audit search and its own named policies. The policies and the fallback policy of the host stay as
@@ -40,25 +43,39 @@ public static class AuditApiExtensions
         {
             foreach (var operation in Operations)
             {
-                var roles = options.RolesFor(operation);
-                authorization.AddPolicy(PolicyOf(operation), policy =>
-                {
-                    policy.RequireAuthenticatedUser();
-                    if (roles.Length > 0) policy.RequireMPCoreRole(roles);
-                    else policy.RequireAssertion(static _ => false);
-                });
+                Allow(PolicyOf(operation), options.RolesFor(operation));
             }
+
+            // Whoever asks or approves must be able to read what it is about.
+            Allow(AnyHoldRole, [.. new[] { AuditOperations.RequestHolds, AuditOperations.ApproveHolds, AuditOperations.ViewHolds }.SelectMany(options.RolesFor).Distinct()]);
+
+            void Allow(string name, string[] roles) => authorization.AddPolicy(name, policy =>
+            {
+                policy.RequireAuthenticatedUser();
+                if (roles.Length > 0) policy.RequireMPCoreRole(roles);
+                else policy.RequireAssertion(static _ => false);
+            });
         });
         services.AddSingleton(options);
         services.AddSingleton<AuditReader>();
+        // The token of a caller goes to the registered address and nowhere else, so no redirect is followed.
+        services.AddHttpClient(HistoryOwners.Client, client => client.MaxResponseContentBufferSize = 256 * 1024)
+            .ConfigurePrimaryHttpMessageHandler(static () => new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false });
+        services.AddSingleton<HistoryOwners>();
+        if (options.Holds is { } holds)
+        {
+            services.AddSingleton(_ => new AuditHolds(holds));
+            services.AddSingleton<AuditHoldApi>();
+        }
+
         services.AddSingleton<AuditApi>();
         services.AddSingleton<IHostedService, AuditApiStartup>();
         return services;
     }
 
     /// <summary>
-    /// Maps <c>GET search</c>, <c>GET history</c> and <c>GET export</c> under <paramref name="prefix"/>. Refuses a host
-    /// that lacks a part the checks depend on.
+    /// Maps <c>search</c>, <c>history</c>, <c>export</c>, <c>quarantine</c>, <c>completeness</c> and, with <c>UseLegalHolds</c>,
+    /// <c>legal-holds</c> under <paramref name="prefix"/>. Refuses a host that lacks a part the checks depend on.
     /// </summary>
     public static RouteGroupBuilder MapMPAudit(this IEndpointRouteBuilder endpoints, string prefix = "/v1/audit")
     {
@@ -86,8 +103,26 @@ public static class AuditApiExtensions
             .RequireAuthorization(PolicyOf(AuditOperations.Search)).Produces<AuditSearchPage>();
         group.MapGet("history", (string? producer, string? entityType, string? entityId, string? limit, string? cursor, HttpContext context) => api.HistoryAsync(context, producer, entityType, entityId, limit, cursor))
             .RequireAuthorization(PolicyOf(AuditOperations.History)).Produces<AuditHistoryPage>();
-        group.MapGet("export", ([AsParameters] FilterParameters filter, HttpContext context) => api.ExportAsync(context, filter))
-            .RequireAuthorization(PolicyOf(AuditOperations.Export)).Produces(StatusCodes.Status200OK, contentType: AuditApi.Lines);
+        group.MapGet("export", ([AsParameters] FilterParameters filter, string? format, HttpContext context) => api.ExportAsync(context, filter, format))
+            .RequireAuthorization(PolicyOf(AuditOperations.Export)).Produces(StatusCodes.Status200OK, contentType: AuditApi.Lines, additionalContentTypes: AuditApi.Csv);
+        group.MapGet("quarantine", (string? destination, string? reason, string? from, string? to, string? limit, string? cursor, HttpContext context) => api.QuarantineAsync(context, destination, reason, from, to, limit, cursor))
+            .RequireAuthorization(PolicyOf(AuditOperations.Quarantine)).Produces<AuditQuarantinePage>();
+        group.MapGet("quarantine/{id}", (string id, HttpContext context) => api.QuarantinedAsync(context, id))
+            .RequireAuthorization(PolicyOf(AuditOperations.Quarantine)).Produces<AuditQuarantineItem>();
+        group.MapGet("completeness", (Delegate)((HttpContext context) => api.CompletenessAsync(context)))
+            .RequireAuthorization(PolicyOf(AuditOperations.Completeness)).Produces<AuditCompleteness>();
+        if (options.Holds is null) return group;
+
+        var holds = endpoints.ServiceProvider.GetRequiredService<AuditHoldApi>();
+        var hold = group.MapGroup("legal-holds");
+        hold.MapGet("", (string? state, string? reviewDue, string? limit, string? cursor, HttpContext context) => holds.ListAsync(context, state, reviewDue, limit, cursor)).RequireAuthorization(AnyHoldRole).Produces<AuditHoldPage>();
+        hold.MapGet("{id}", (string id, HttpContext context) => holds.FindAsync(context, id)).RequireAuthorization(AnyHoldRole).Produces<AuditHold>();
+        hold.MapGet("{id}/events", (string id, string? limit, string? cursor, HttpContext context) => holds.EventsAsync(context, id, limit, cursor)).RequireAuthorization(PolicyOf(AuditOperations.ViewHolds)).Produces<AuditSearchPage>();
+        hold.MapPost("", (Delegate)((HttpContext context) => holds.RequestAsync(context))).RequireAuthorization(PolicyOf(AuditOperations.RequestHolds)).Produces<AuditHoldResult>(StatusCodes.Status201Created);
+        hold.MapPost("{id}/change", (string id, HttpContext context) => holds.ChangeAsync(context, id)).RequireAuthorization(PolicyOf(AuditOperations.RequestHolds)).Produces<AuditHoldResult>();
+        hold.MapPost("{id}/release", (string id, HttpContext context) => holds.ReleaseAsync(context, id)).RequireAuthorization(PolicyOf(AuditOperations.RequestHolds)).Produces<AuditHold>();
+        hold.MapPost("{id}/approve", (string id, HttpContext context) => holds.DecideAsync(context, id, approve: true)).RequireAuthorization(PolicyOf(AuditOperations.ApproveHolds)).Produces<AuditHold>();
+        hold.MapPost("{id}/reject", (string id, HttpContext context) => holds.DecideAsync(context, id, approve: false)).RequireAuthorization(PolicyOf(AuditOperations.ApproveHolds)).Produces<AuditHold>();
         return group;
     }
 
@@ -95,10 +130,12 @@ public static class AuditApiExtensions
 }
 
 /// <summary>The endpoints. The role is checked before they run; tenant and dimensions are checked here.</summary>
-internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICurrentActorAccessor actors, ILogger<AuditApi> logger)
+internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, HistoryOwners owners, ICurrentActorAccessor actors, ILogger<AuditApi> logger, AuditHolds? holds = null)
 {
-    public const string Lines = "application/x-ndjson";
+    public const string Lines = "application/x-ndjson", Csv = "text/csv";
     private const string Module = "Audit";
+
+    public AuditHolds? Holds => holds;
 
     public Task<IResult> SearchAsync(HttpContext context, FilterParameters parameters, string? limit, string? cursor) => AnswerAsync(context, async view =>
     {
@@ -112,15 +149,56 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
     {
         AuditRequests.RequireKnown(context.Request.Query, "producer", "entityType", "entityId", "limit", "cursor");
         // The producer is part of the question: two services may each have a type of the same name.
-        var page = await reader.HistoryAsync(view, Required(nameof(producer), producer), Required(nameof(entityType), entityType), Required(nameof(entityId), entityId),
-            AuditRequests.Limit(limit), AuditRequests.Cursor<HistoryPlace>(cursor), context.RequestAborted).ConfigureAwait(false);
+        var (owner, type, id) = (Required(nameof(producer), producer), Required(nameof(entityType), entityType), Required(nameof(entityId), entityId));
+        var (most, after) = (AuditRequests.Limit(limit), AuditRequests.Cursor<HistoryPlace>(cursor));
+        // Before the log is read, so that the answer does not tell whether it holds anything about the record.
+        var (verdict, visible) = await owners.AskAsync(context, owner, type, id).ConfigureAwait(false);
+        if (verdict == HistoryOwners.Verdict.Denied) return Failure("HISTORY_DENIED", ErrorCategory.Forbidden);
+        if (verdict != HistoryOwners.Verdict.Allowed) return Failure("HISTORY_OWNER_UNAVAILABLE", ErrorCategory.DependencyUnavailable);
+        var page = await reader.HistoryAsync(view, owner, type, id, most, after, context.RequestAborted).ConfigureAwait(false);
+        if (visible is not null) page = page with { Items = [.. page.Items.Select(item => HistoryOwners.Reduce(item, visible))] };
         await RecordAsync(context, "audit.history", page.Items.Count).ConfigureAwait(false);
         return Json(page);
     });
 
-    public Task<IResult> ExportAsync(HttpContext context, FilterParameters parameters) => AnswerAsync(context, async view =>
+    public Task<IResult> QuarantineAsync(HttpContext context, string? destination, string? reason, string? from, string? to, string? limit, string? cursor) => PlatformAsync(context, async () =>
     {
-        AuditRequests.RequireKnown(context.Request.Query, FilterParameters.Names);
+        AuditRequests.RequireKnown(context.Request.Query, "destination", "reason", "from", "to", "limit", "cursor");
+        var before = cursor is null ? (long?)null : long.TryParse(cursor, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var place) ? place : throw new InvalidAuditRequestException("cursor", "INVALID_VALUE");
+        var (start, end) = AuditRequests.Period(from, to);
+        var page = await reader.QuarantineAsync(destination, reason, start, end, before, AuditRequests.Limit(limit), context.RequestAborted).ConfigureAwait(false);
+        await RecordAsync(context, "audit.quarantine", page.Items.Count).ConfigureAwait(false);
+        return Json(page);
+    });
+
+    public Task<IResult> QuarantinedAsync(HttpContext context, string id) => PlatformAsync(context, async () =>
+    {
+        AuditRequests.RequireKnown(context.Request.Query);
+        var item = long.TryParse(id, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var number) ? await reader.QuarantinedAsync(number, context.RequestAborted).ConfigureAwait(false) : null;
+        if (item is null) return Failure("MESSAGE_NOT_FOUND", ErrorCategory.NotFound);
+        await RecordAsync(context, "audit.quarantine", 1).ConfigureAwait(false);
+        return Json(item);
+    });
+
+    public Task<IResult> CompletenessAsync(HttpContext context) => PlatformAsync(context, async () =>
+    {
+        AuditRequests.RequireKnown(context.Request.Query);
+        var answer = await reader.CompletenessAsync(context.RequestAborted).ConfigureAwait(false);
+        await RecordAsync(context, "audit.completeness", answer.Producers.Count).ConfigureAwait(false);
+        return Json(answer);
+    });
+
+    /// <summary>
+    /// For what is not separated by tenant: a service serves them all, and a refused message may belong to any of them,
+    /// whatever it says. So a tenant's own auditor does not see it.
+    /// </summary>
+    private Task<IResult> PlatformAsync(HttpContext context, Func<Task<IResult>> answer) => AnswerAsync(context, view =>
+        options.SingleTenantId is not null || view.Scopes.Contains("platform") ? answer() : Task.FromResult(Failure("PLATFORM_ROLE_REQUIRED", ErrorCategory.Forbidden)));
+
+    public Task<IResult> ExportAsync(HttpContext context, FilterParameters parameters, string? format) => AnswerAsync(context, async view =>
+    {
+        AuditRequests.RequireKnown(context.Request.Query, [.. FilterParameters.Names, "format"]);
+        if (format is not (null or "ndjson" or "csv")) throw new InvalidAuditRequestException("format", "INVALID_VALUE");
         var filter = AuditRequests.Check(parameters);
         _ = Required("from", parameters.From);
         _ = Required("to", parameters.To);
@@ -130,7 +208,7 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
         {
             // Committed before the first byte leaves.
             var attempt = await StartAsync(context, export.Count).ConfigureAwait(false);
-            return new ExportResult(this, export, attempt);
+            return new ExportResult(this, export, attempt, format == "csv");
         }
         catch
         {
@@ -139,7 +217,7 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
         }
     });
 
-    private async Task<IResult> AnswerAsync(HttpContext context, Func<AuditView, Task<IResult>> answer)
+    public async Task<IResult> AnswerAsync(HttpContext context, Func<AuditView, Task<IResult>> answer)
     {
         context.Response.Headers.CacheControl = "no-store";
         if (ViewOf(context) is not { } view) return Failure("NO_READABLE_SCOPE", ErrorCategory.Forbidden);
@@ -160,6 +238,11 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
             logger.LogError(exception, "The audit database does not answer.");
             return Failure("AUDIT_DATABASE_UNAVAILABLE", ErrorCategory.DependencyUnavailable);
         }
+        catch (AuditCapacityExceededException)
+        {
+            // Not logged for each request: whoever keeps the limit has said it once.
+            return Failure("AUDIT_BACKLOG_FULL", ErrorCategory.DependencyUnavailable);
+        }
     }
 
     /// <summary>No connection, or PostgreSQL shuts down, starts or takes no more connections. Any other error is a defect and stays one.</summary>
@@ -178,12 +261,13 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
 
     private string? TenantOf(HttpContext context)
     {
-        var tenant = options.SingleTenantId ?? context.RequestServices.GetRequiredService<ITenantContext>().TenantId;
-        return string.IsNullOrWhiteSpace(tenant) ? null : tenant;
+        if (options.SingleTenantId is { } only) return only;
+        // MP Core cannot store a record of a longer one, so no event has it and no read by it could be recorded.
+        return context.RequestServices.GetRequiredService<ITenantContext>().TenantId is { Length: <= TenantHeader.MaximumLength } tenant && !string.IsNullOrWhiteSpace(tenant) ? tenant : null;
     }
 
     /// <summary>Records a read, then lets its data go. A failure leaves the caller without data.</summary>
-    private async Task RecordAsync(HttpContext context, string action, long count)
+    public async Task RecordAsync(HttpContext context, string action, long count)
     {
         if (!options.RecordReads) return;
         using var scope = PlatformScope(context);
@@ -218,6 +302,7 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
     {
         var asked = context.Request.Query.Where(parameter => !parameter.Key.Equals("cursor", StringComparison.OrdinalIgnoreCase))
             .ToDictionary(parameter => "query." + parameter.Key, parameter => parameter.Value.ToString());
+        foreach (var (name, value) in context.Request.RouteValues) asked["path." + name] = value?.ToString() ?? "";
         asked["events"] = count.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return asked;
     }
@@ -225,16 +310,16 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
     private static string Required(string name, string? value) => value ?? throw new InvalidAuditRequestException(name, "REQUIRED");
 
     /// <summary>With settings of its own: those of the host must not change the contract.</summary>
-    private static IResult Json<T>(T page) => Results.Json(page, JsonSerializerOptions.Default);
+    public static IResult Json<T>(T page) => Results.Json(page, JsonSerializerOptions.Default);
 
-    private static IResult Failure(string code, ErrorCategory category) =>
+    public static IResult Failure(string code, ErrorCategory category) =>
         Result.FromFailure(new FailureDescriptor(new ErrorIdentity("mpaudit", code), category, new FailureMessageDescriptor("mpaudit." + code.ToLowerInvariant()))).ToHttpResult();
 
     /// <summary>
     /// Sends an export line by line. When it breaks off, the connection is cut and not closed in order, because a file
     /// that ends early looks like a complete one.
     /// </summary>
-    private sealed class ExportResult(AuditApi api, AuditReader.Export export, AuditReadAttempt? attempt) : IResult
+    private sealed class ExportResult(AuditApi api, AuditReader.Export export, AuditReadAttempt? attempt, bool csv) : IResult
     {
         public async Task ExecuteAsync(HttpContext context)
         {
@@ -242,11 +327,13 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
             long sent = 0;
             try
             {
-                context.Response.ContentType = Lines;
-                context.Response.Headers.ContentDisposition = "attachment; filename=\"audit.ndjson\"";
+                context.Response.ContentType = csv ? Csv + "; charset=utf-8" : Lines;
+                context.Response.Headers.ContentDisposition = $"attachment; filename=\"audit.{(csv ? "csv" : "ndjson")}\"";
+                if (csv) await context.Response.WriteAsync(AuditCsv.Header + "\r\n", Encoding.UTF8, context.RequestAborted).ConfigureAwait(false);
                 await foreach (var line in export.LinesAsync(context.RequestAborted).ConfigureAwait(false))
                 {
-                    await context.Response.WriteAsync(line + "\n", Encoding.UTF8, context.RequestAborted).ConfigureAwait(false);
+                    var text = csv ? AuditCsv.Row(JsonSerializer.Deserialize<AuditEvent>(line)!) + "\r\n" : line + "\n";
+                    await context.Response.WriteAsync(text, Encoding.UTF8, context.RequestAborted).ConfigureAwait(false);
                     sent++;
                 }
 
@@ -266,13 +353,14 @@ internal sealed class AuditApi(AuditApiOptions options, AuditReader reader, ICur
 }
 
 /// <summary>Checks the audit database before the host takes requests.</summary>
-internal sealed class AuditApiStartup(AuditReader reader, ILogger<AuditApiStartup> logger) : IHostedService
+internal sealed class AuditApiStartup(AuditReader reader, ILogger<AuditApiStartup> logger, AuditHolds? holds = null) : IHostedService
 {
     public async Task StartAsync(CancellationToken cancellationToken)
     {
         try
         {
             await reader.RequireSchemaAsync(cancellationToken).ConfigureAwait(false);
+            if (holds is not null) await holds.RequireDatabaseAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (NpgsqlException exception)
         {

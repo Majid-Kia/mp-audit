@@ -1,6 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
     <Compile Include="../Shared/**/*.cs" />
+    <!-- A test runs the SQL it tells an administrator to use. -->
+    <None Include="../../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/MPAudit.Publishing/MPAudit.Publishing.csproj" />

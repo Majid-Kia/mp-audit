@@ -1,10 +1,12 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using MPAudit.Contracts;
 using Npgsql;
 using Wolverine;
 using Wolverine.Configuration;
 using Wolverine.Runtime;
+using Wolverine.Runtime.Routing;
 
 namespace MPAudit.Collector;
 
@@ -13,8 +15,8 @@ public static class AuditCollectorExtensions
 {
     /// <summary>
     /// Runs the collector in this backend. Then listen to the destinations of the producers with the package of the
-    /// broker, such as <c>ListenToMPAuditOnKafka</c>. The host does not start when a producer has no listener, or
-    /// when the audit database has an older schema than this package needs.
+    /// broker, such as <c>ListenToMPAuditOnKafka</c>. The host does not start when a producer has no listener, when
+    /// the answers to the services have no route, or when the audit database has an older schema than this package needs.
     /// </summary>
     /// <returns>The options, for the package of the broker.</returns>
     public static AuditCollectorOptions AddMPAuditCollector(this WolverineOptions wolverine, Action<AuditCollectorOptions> configure)
@@ -34,12 +36,13 @@ public static class AuditCollectorExtensions
         wolverine.Services.AddSingleton(provider => new AuditCollector(options, new AuditGate(options, provider.GetService<TimeProvider>() ?? TimeProvider.System),
             provider.GetRequiredService<AuditStore>(), provider.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping, provider.GetRequiredService<ILogger<AuditCollector>>()));
         wolverine.Services.AddSingleton<IHostedService, CollectorStartup>();
+        wolverine.Services.AddSingleton<IHostedService>(provider => new AuditCompletenessCheck(options, provider.GetRequiredService<AuditStore>(), provider.GetRequiredService<IWolverineRuntime>(), provider.GetRequiredService<ILogger<AuditCompletenessCheck>>()));
         return options;
     }
 }
 
 /// <summary>Refuses a host that would not collect, or would lose what it collects. Runs once Wolverine knows its listeners.</summary>
-internal sealed class CollectorStartup(AuditCollector collector, AuditStore store, IWolverineRuntime runtime, ILogger<CollectorStartup> logger) : IHostedLifecycleService
+internal sealed class CollectorStartup(AuditCollector collector, AuditStore store, IWolverineRuntime runtime, ILogger<CollectorStartup> logger, AuditHolds? holds = null) : IHostedLifecycleService
 {
     public async Task StartedAsync(CancellationToken cancellationToken)
     {
@@ -52,6 +55,18 @@ internal sealed class CollectorStartup(AuditCollector collector, AuditStore stor
             {
                 throw new InvalidOperationException($"The listener of '{destination}' is {listener.Mode}. It must be Inline: otherwise the broker counts an event as received before it is stored.");
             }
+        }
+
+        var receipts = AuditContract.ReceiptsDestination(collector.Options.Product);
+        if (!runtime.RoutingFor(typeof(AuditReceipt)).Routes.OfType<MessageRoute>().Any(route => route.Sender.Destination.AbsolutePath.EndsWith("/" + receipts, StringComparison.Ordinal)))
+        {
+            throw new InvalidOperationException($"The audit collector cannot answer the services: add a route for {nameof(AuditReceipt)} to '{receipts}'.");
+        }
+
+        // The events about the holds are stored without the check that every other event passes.
+        if (holds is not null && holds.Options.Product == collector.Options.Product && !collector.Options.RetentionClasses.Contains(holds.Options.RetentionClass))
+        {
+            throw new InvalidOperationException($"The legal holds use the retention class '{holds.Options.RetentionClass}', which the audit collector does not have: add it to RetentionClasses, or give the holds another.");
         }
 
         int version;

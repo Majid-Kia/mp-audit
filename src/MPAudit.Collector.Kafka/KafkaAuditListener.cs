@@ -1,4 +1,5 @@
 using Confluent.Kafka;
+using MPAudit.Contracts;
 using Wolverine;
 using Wolverine.Kafka;
 
@@ -8,7 +9,8 @@ namespace MPAudit.Collector.Kafka;
 public static class KafkaAuditListenerExtensions
 {
     /// <summary>
-    /// Listens to the topic of every registered producer, as one consumer group for each product. The host configures
+    /// Listens to the topic of every registered producer, as one consumer group for each product, and answers the
+    /// services on <see cref="AuditContract.ReceiptsDestination"/>. The host configures
     /// Kafka itself, with <c>UseMPCoreKafka</c> or <c>UseKafka</c>; its broker addresses and credentials are used here.
     /// </summary>
     public static WolverineOptions ListenToMPAuditOnKafka(this WolverineOptions wolverine, AuditCollectorOptions collector)
@@ -38,6 +40,8 @@ public static class KafkaAuditListenerExtensions
                 });
         }
 
+        // One that gets lost is written again, so this route needs no outbox.
+        wolverine.PublishMessage<AuditReceipt>().ToKafkaTopic(AuditContract.ReceiptsDestination(collector.Product));
         return wolverine;
     }
 

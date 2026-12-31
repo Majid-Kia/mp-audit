@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http;
+using MPAudit.Collector;
 using MPAudit.Contracts;
 using MPCore.Application.Results;
 
@@ -15,25 +16,29 @@ internal sealed record FilterParameters(string? From, string? To, string? Produc
     public static readonly string[] Names = [.. typeof(FilterParameters).GetConstructors()[0].GetParameters().Select(parameter => JsonNamingPolicy.CamelCase.ConvertName(parameter.Name!))];
 }
 
-/// <summary>The checked filters. <see cref="Equal"/> holds a column and the value it must have.</summary>
-internal sealed record AuditFilter(DateTimeOffset? From, DateTimeOffset? To, IReadOnlyList<(string Column, string Value)> Equal);
+/// <summary>The checked filters. <see cref="Equal"/> holds a column and the value it must have; <see cref="Hold"/> a hold that covers the event.</summary>
+internal sealed record AuditFilter(DateTimeOffset? From, DateTimeOffset? To, IReadOnlyList<(string Column, string Value)> Equal, AuditHold? Hold = null);
 
 /// <summary>A request that cannot be answered as it was asked.</summary>
-internal sealed class InvalidAuditRequestException(string parameter, string rule) : Exception($"{parameter}: {rule}")
+internal sealed class InvalidAuditRequestException(string parameter, string rule, string code = "INVALID_QUERY") : Exception($"{parameter}: {rule}")
 {
     public Result ToResult()
     {
         var path = JsonNamingPolicy.SnakeCaseLower.ConvertName(Parameter);
-        var message = new FailureMessageDescriptor("mpaudit.invalid_query");
-        return Result.FromFailure(new FailureDescriptor(new ErrorIdentity("mpaudit", "INVALID_QUERY"), ErrorCategory.Validation, message,
-            details: [new ValidationFailureDetail([new FieldViolation(Regex.IsMatch(path, "^[a-z][a-z0-9_]{0,99}$") ? path : "query", rule, message)])]));
+        var message = new FailureMessageDescriptor("mpaudit." + code.ToLowerInvariant());
+        return Result.FromFailure(new FailureDescriptor(new ErrorIdentity("mpaudit", code), ErrorCategory.Validation, message,
+            details: [new ValidationFailureDetail([new FieldViolation(Regex.IsMatch(path, "^[a-z][a-z0-9_]{0,99}$") ? path : code == InvalidBodyCode ? "body" : "query", rule, message)])]));
     }
 
     public string Parameter { get; } = parameter;
+    private const string InvalidBodyCode = AuditRequests.InvalidBody;
 }
 
 internal static class AuditRequests
 {
+    public const string InvalidBody = "INVALID_BODY";
+    private const int MaxBody = 1024 * 1024;
+    private static readonly JsonSerializerOptions Strict = new() { AllowDuplicateProperties = false, UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow };
     public const int DefaultLimit = 50, MaxLimit = 200, MaxValueLength = 500;
     private static readonly JsonSerializerOptions Complete = new() { RespectRequiredConstructorParameters = true, RespectNullableAnnotations = true };
     private static readonly string[] TimeFormats = ["yyyy-MM-dd", "yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK"];
@@ -72,8 +77,28 @@ internal static class AuditRequests
         Add("entity_type", p.EntityType);
         Add("entity_id", p.EntityId);
         Add("trace_id", p.TraceId);
-        var filter = new AuditFilter(Time("from", p.From), Time("to", p.To), equal);
-        return filter.From >= filter.To ? throw new InvalidAuditRequestException("to", "NOT_AFTER_FROM") : filter;
+        var (from, to) = Period(p.From, p.To);
+        return new(from, to, equal);
+    }
+
+    /// <summary>A body with a member that is not known is refused, for the same reason as a filter.</summary>
+    public static async Task<T> BodyAsync<T>(HttpContext context)
+    {
+        if (!context.Request.HasJsonContentType()) throw new InvalidAuditRequestException("body", "JSON_REQUIRED", InvalidBody);
+        if (context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } size) size.MaxRequestBodySize = MaxBody;
+        try
+        {
+            return await JsonSerializer.DeserializeAsync<T>(context.Request.Body, Strict, context.RequestAborted).ConfigureAwait(false) ?? throw new JsonException();
+        }
+        catch (BadHttpRequestException exception) when (exception.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            throw new InvalidAuditRequestException("body", "TOO_LARGE", InvalidBody);
+        }
+        catch (JsonException exception)
+        {
+            // The first member of the path, such as $.selector.from.
+            throw new InvalidAuditRequestException(exception.Path?.Split('.').ElementAtOrDefault(1) ?? "body", "INVALID_VALUE", InvalidBody);
+        }
     }
 
     public static int Limit(string? value) =>
@@ -100,6 +125,13 @@ internal static class AuditRequests
         {
             throw new InvalidAuditRequestException("cursor", "INVALID_VALUE");
         }
+    }
+
+    /// <summary>A period that ends before it begins holds nothing, which must not look like an answer.</summary>
+    public static (DateTimeOffset? From, DateTimeOffset? To) Period(string? from, string? to)
+    {
+        var period = (From: Time("from", from), To: Time("to", to));
+        return period.From >= period.To ? throw new InvalidAuditRequestException("to", "NOT_AFTER_FROM") : period;
     }
 
     /// <summary>A date or a time of ISO 8601. Without an offset it is UTC, never the time zone of the server.</summary>

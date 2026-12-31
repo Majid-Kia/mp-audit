@@ -8,6 +8,7 @@
   <ItemGroup>
     <ProjectReference Include="../MPAudit.Contracts/MPAudit.Contracts.csproj" />
     <MPCoreReference Include="MPCore.Audit.Abstractions" />
+    <MPCoreReference Include="MPCore.Audit.EntityFrameworkCore.PostgreSql" />
     <PackageReference Include="Microsoft.EntityFrameworkCore" />
     <!-- Pinned with EF Core, as MP Core does: left transitive it resolves to an older patch. -->
     <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
