@@ -448,11 +448,13 @@ services.AddMPAuditIntegrity(integrity =>
 ```
 
 ```bash
-openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out audit-signing.pem
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -pkeyopt ec_param_enc:named_curve -out audit-signing.pem
 openssl pkey -in audit-signing.pem -pubout -out audit-signing.pub
 mpaudit db migrate --sealer shop_audit_sealer   # Starts the sealing, also of the events that are there already.
 mpaudit verify audit-signing.pub                # With MPAUDIT_DATABASE as the user of the search.
 ```
+
+On a Mac, one key in about 250 is refused as "not an EC key": the `openssl` of macOS drops a leading zero. Make another one.
 
 **It cannot be switched off again** without looking like a loss, so decide first.
 
