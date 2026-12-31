@@ -1,0 +1,92 @@
+using Npgsql;
+
+namespace MPAudit.Collector;
+
+/// <summary>
+/// The schema of the audit database. Run <see cref="MigrateAsync"/> in the pipeline of the product, with a database
+/// user that may change the schema, before the backend that hosts the collector is deployed. The running host never
+/// changes the schema.
+/// </summary>
+public static class AuditDatabase
+{
+    private static readonly (int Version, string Resource)[] Migrations =
+        [.. typeof(AuditDatabase).Assembly.GetManifestResourceNames().Where(name => name.EndsWith(".sql", StringComparison.Ordinal))
+            .Select(name => (int.Parse(name[..3], System.Globalization.CultureInfo.InvariantCulture), name)).Order()];
+
+    /// <summary>The schema version this package needs.</summary>
+    public static int CurrentVersion => Migrations[^1].Version;
+
+    /// <summary>
+    /// Brings the database to <see cref="CurrentVersion"/>, in one transaction. Safe to repeat, and to run twice at once.
+    /// </summary>
+    /// <param name="connectionString">The audit database, with a user that may change its schema.</param>
+    /// <param name="collectorRole">
+    /// The existing database user of the running collector. It gets the right to add events and none to change or
+    /// delete one. Null when the product grants the rights itself.
+    /// </param>
+    /// <param name="readerRole">
+    /// The existing database user of the running search. It gets the right to read events, of the scopes a query
+    /// names, and no other. Null when the product grants the rights itself.
+    /// </param>
+    /// <param name="cancellationToken">Cancels the migration; nothing is then changed.</param>
+    /// <returns>How many migrations were applied.</returns>
+    public static async Task<int> MigrateAsync(string connectionString, string? collectorRole = null, string? readerRole = null, CancellationToken cancellationToken = default)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        await RunAsync("SELECT pg_advisory_xact_lock(hashtextextended('mpaudit.migrate', 0))").ConfigureAwait(false);
+        await RunAsync("""
+            CREATE SCHEMA IF NOT EXISTS mpaudit;
+            CREATE TABLE IF NOT EXISTS mpaudit.schema_versions (version integer PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now());
+            """).ConfigureAwait(false);
+
+        var installed = await InstalledVersionAsync(connection, cancellationToken).ConfigureAwait(false);
+        var missing = Migrations.Where(migration => migration.Version > installed).ToList();
+        foreach (var (version, resource) in missing)
+        {
+            using var script = new StreamReader(typeof(AuditDatabase).Assembly.GetManifestResourceStream(resource)!);
+            await RunAsync(await script.ReadToEndAsync(cancellationToken).ConfigureAwait(false)).ConfigureAwait(false);
+            await RunAsync($"INSERT INTO mpaudit.schema_versions (version) VALUES ({version})").ConfigureAwait(false);
+        }
+
+        if (collectorRole is not null)
+        {
+            var role = new NpgsqlCommandBuilder().QuoteIdentifier(collectorRole);
+            await RunAsync($"""
+                GRANT USAGE ON SCHEMA mpaudit TO {role};
+                GRANT SELECT ON mpaudit.schema_versions TO {role};
+                GRANT SELECT, INSERT ON mpaudit.identities TO {role};
+                GRANT INSERT ON mpaudit.events, mpaudit.quarantine TO {role};
+                GRANT EXECUTE ON FUNCTION mpaudit.ensure_partition(text, timestamptz) TO {role};
+                """).ConfigureAwait(false);
+        }
+
+        if (readerRole is not null)
+        {
+            var role = new NpgsqlCommandBuilder().QuoteIdentifier(readerRole);
+            await RunAsync($"""
+                GRANT USAGE ON SCHEMA mpaudit TO {role};
+                GRANT SELECT ON mpaudit.schema_versions, mpaudit.events TO {role};
+                """).ConfigureAwait(false);
+        }
+
+        await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
+        return missing.Count;
+
+        async Task RunAsync(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, connection, transaction);
+            await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>The version in the database, or 0 without a schema.</summary>
+    internal static async Task<int> InstalledVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
+    {
+        await using var exists = new NpgsqlCommand("SELECT to_regclass('mpaudit.schema_versions') IS NOT NULL", connection);
+        if (!(bool)(await exists.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!) return 0;
+        await using var version = new NpgsqlCommand("SELECT coalesce(max(version), 0) FROM mpaudit.schema_versions", connection);
+        return (int)(await version.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false))!;
+    }
+}

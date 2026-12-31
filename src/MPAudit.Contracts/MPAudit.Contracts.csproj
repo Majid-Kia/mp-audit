@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>The audit event of MP Audit: its C# types, its JSON Schema, its payload hash and the names of its destinations. No dependencies.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Schemas/*.json" LogicalName="%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

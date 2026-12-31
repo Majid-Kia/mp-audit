@@ -1,0 +1,17 @@
+<Project>
+  <!-- A project names an MP Core package once, as MPCoreReference; MPCoreSource decides what that means. -->
+  <ItemGroup Condition="'$(MPCoreSource)' == 'Local'">
+    <ProjectReference Include="@(MPCoreReference->'$(MPCoreRoot)/src/%(Identity)/%(Identity).csproj')" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(MPCoreSource)' == 'NuGet'">
+    <PackageReference Include="@(MPCoreReference)" />
+    <PackageVersion Include="@(MPCoreReference)" Version="$(MPCoreVersion)" />
+  </ItemGroup>
+  <Target Name="MPAuditCheckMPCoreSource" BeforeTargets="CollectPackageReferences;Build">
+    <Error Condition="'$(MPCoreSource)' != 'Local' AND '$(MPCoreSource)' != 'NuGet'" Code="MPAUDIT0001" Text="MPCoreSource is '$(MPCoreSource)'. Use Local or NuGet." />
+    <Error Condition="'$(MPCoreSource)' == 'Local' AND '@(MPCoreReference)' != '' AND !Exists('$(MPCoreRoot)/src')" Code="MPAUDIT0002" Text="No MP Core checkout at $(MPCoreRoot). Set MPCoreRoot to one, or MPCoreSource to NuGet." />
+  </Target>
+  <Target Name="MPAuditRefuseLocalPack" BeforeTargets="GenerateNuspec" Condition="'$(MPCoreSource)' == 'Local' AND '@(MPCoreReference)' != ''">
+    <Error Code="MPAUDIT0003" Text="$(MSBuildProjectName) was built against a local checkout of MP Core. Pack with -p:MPCoreSource=NuGet, so that the package is built against the MP Core version it names." />
+  </Target>
+</Project>

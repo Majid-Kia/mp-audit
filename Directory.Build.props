@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <!--
+    Where MP Core comes from.
+      Local  builds it from a checkout beside this repository. Needed while the MP Core version below is not
+             published. A package cannot be made this way: see Directory.Build.targets.
+      NuGet  restores the published packages.
+  -->
+  <PropertyGroup>
+    <MPCoreVersion>1.1.0</MPCoreVersion>
+    <MPCoreSource Condition="'$(MPCoreSource)' == ''">Local</MPCoreSource>
+    <MPCoreRoot Condition="'$(MPCoreRoot)' == ''">$(MSBuildThisFileDirectory)../mp/mpcore</MPCoreRoot>
+  </PropertyGroup>
+</Project>

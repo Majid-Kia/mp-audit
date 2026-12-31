@@ -1,0 +1,15 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MPAudit.AspNetCore/MPAudit.AspNetCore.csproj" />
+    <Project Path="src/MPAudit.Collector.Kafka/MPAudit.Collector.Kafka.csproj" />
+    <Project Path="src/MPAudit.Collector/MPAudit.Collector.csproj" />
+    <Project Path="src/MPAudit.Contracts/MPAudit.Contracts.csproj" />
+    <Project Path="src/MPAudit.Publishing/MPAudit.Publishing.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/MPAudit.AspNetCore.Tests/MPAudit.AspNetCore.Tests.csproj" />
+    <Project Path="tests/MPAudit.Collector.Tests/MPAudit.Collector.Tests.csproj" />
+    <Project Path="tests/MPAudit.Contracts.Tests/MPAudit.Contracts.Tests.csproj" />
+    <Project Path="tests/MPAudit.Publishing.Tests/MPAudit.Publishing.Tests.csproj" />
+  </Folder>
+</Solution>

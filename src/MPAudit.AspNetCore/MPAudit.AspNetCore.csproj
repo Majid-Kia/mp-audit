@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Search, record history and export of the audit log of a product, as REST endpoints with tenant, role and access-dimension checks.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="MPAudit.AspNetCore.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="../MPAudit.Contracts/MPAudit.Contracts.csproj" />
+    <MPCoreReference Include="MPCore.Audit.Abstractions" />
+    <MPCoreReference Include="MPCore.Security.AspNetCore" />
+    <MPCoreReference Include="MPCore.Tenancy.Abstractions" />
+    <MPCoreReference Include="MPCore.Transport.Http" />
+    <PackageReference Include="Npgsql" />
+  </ItemGroup>
+</Project>

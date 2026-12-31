@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>The collector of MP Audit: runs inside one backend of a product, checks the audit events of its services and stores each one once in the audit database of the product.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Migrations/*.sql" LogicalName="%(Filename)%(Extension)" />
+    <InternalsVisibleTo Include="MPAudit.Collector.Kafka" />
+    <InternalsVisibleTo Include="MPAudit.Collector.Tests" />
+    <InternalsVisibleTo Include="MPAudit.AspNetCore.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MPAudit.Contracts/MPAudit.Contracts.csproj" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Npgsql" />
+    <PackageReference Include="WolverineFx" />
+  </ItemGroup>
+</Project>

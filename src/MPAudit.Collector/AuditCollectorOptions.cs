@@ -1,0 +1,75 @@
+using MPAudit.Contracts;
+
+namespace MPAudit.Collector;
+
+/// <summary>What the collector of one product accepts, and where it stores it.</summary>
+public sealed class AuditCollectorOptions
+{
+    private readonly Dictionary<string, AuditProducer> _producers = new(StringComparer.Ordinal);
+
+    /// <summary>The product key, the same as in the services of the product. Required.</summary>
+    public string Product { get; set; } = "";
+
+    /// <summary>
+    /// The audit database of the product, with the database user that <see cref="AuditDatabase.MigrateAsync"/> gave
+    /// its rights to. Never a database of the business. Required.
+    /// </summary>
+    public string ConnectionString { get; set; } = "";
+
+    /// <summary>For a single-tenant product: the only tenant whose events are accepted. Null accepts any tenant.</summary>
+    public string? SingleTenantId { get; set; }
+
+    /// <summary>
+    /// The retention classes of the product, each a lowercase letter and then lowercase letters, digits and hyphens,
+    /// 40 characters at most. An event of another class is quarantined. At least one.
+    /// </summary>
+    public ISet<string> RetentionClasses { get; } = new HashSet<string>(StringComparer.Ordinal);
+
+    /// <summary>How long the collector waits before it tries again, when the audit database does not answer.</summary>
+    public TimeSpan RetryDelay { get; set; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>The registered producers.</summary>
+    public IReadOnlyCollection<AuditProducer> Producers => _producers.Values;
+
+    /// <summary>Registers a service that may report events.</summary>
+    /// <param name="name">Its name, the same as in its <c>AddMPAuditPublishing</c>.</param>
+    /// <param name="entityTypes">The entity types it may report. An event about another type is quarantined.</param>
+    /// <param name="mayUsePlatformScope">Whether it may report events that belong to no tenant.</param>
+    public AuditCollectorOptions AddProducer(string name, IEnumerable<string> entityTypes, bool mayUsePlatformScope = false)
+    {
+        ArgumentNullException.ThrowIfNull(entityTypes);
+        if (!_producers.TryAdd(AuditContract.Key(name), new AuditProducer(name, entityTypes.ToHashSet(StringComparer.Ordinal), mayUsePlatformScope)))
+        {
+            throw new ArgumentException($"The producer '{name}' is registered twice.", nameof(name));
+        }
+
+        return this;
+    }
+
+    /// <summary>The destination of one registered producer: its topic or queue.</summary>
+    public string DestinationOf(AuditProducer producer)
+    {
+        ArgumentNullException.ThrowIfNull(producer);
+        return AuditContract.EventsDestination(Product, producer.Name);
+    }
+
+    internal void Validate()
+    {
+        _ = AuditContract.Key(Product);
+        ArgumentException.ThrowIfNullOrWhiteSpace(ConnectionString);
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(RetryDelay, TimeSpan.Zero);
+        if (SingleTenantId is { Length: 0 }) throw new ArgumentException("SingleTenantId is empty. Leave it null to accept any tenant.");
+        if (_producers.Count == 0) throw new InvalidOperationException("The audit collector has no producer: call AddProducer for each service.");
+        if (RetentionClasses.Count == 0) throw new InvalidOperationException("The audit collector has no retention class.");
+        foreach (var name in RetentionClasses)
+        {
+            if (AuditContract.Key(name).Length > 40) throw new ArgumentException($"The retention class '{name}' is longer than 40 characters.");
+        }
+    }
+}
+
+/// <summary>A registered producer.</summary>
+/// <param name="Name">Its name in the audit log.</param>
+/// <param name="EntityTypes">The entity types it may report.</param>
+/// <param name="MayUsePlatformScope">Whether it may report events that belong to no tenant.</param>
+public sealed record AuditProducer(string Name, IReadOnlySet<string> EntityTypes, bool MayUsePlatformScope);

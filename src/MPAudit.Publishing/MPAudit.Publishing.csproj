@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>The relay of MP Audit: runs inside each service, takes its committed audit records and hands them to Wolverine's durable outbox, which sends them to the audit log of the product.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="MPAudit.Publishing.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MPAudit.Contracts/MPAudit.Contracts.csproj" />
+    <MPCoreReference Include="MPCore.Audit.Abstractions" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore" />
+    <!-- Pinned with EF Core, as MP Core does: left transitive it resolves to an older patch. -->
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
+    <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
+    <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+    <PackageReference Include="WolverineFx" />
+    <PackageReference Include="WolverineFx.EntityFrameworkCore" />
+  </ItemGroup>
+</Project>
