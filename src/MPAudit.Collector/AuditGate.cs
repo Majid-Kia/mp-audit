@@ -51,6 +51,10 @@ internal sealed class AuditGate
         _options = options;
         _clock = clock;
         _producers = options.Producers.ToDictionary(options.DestinationOf, StringComparer.Ordinal);
+        if (options.IdentityEvents.Topics.Count == 0) return;
+        // Nobody listens to a destination with this name. What comes from it was translated in this process.
+        var identity = new AuditProducer(AuditIdentityEventOptions.Producer, new HashSet<string>(), MayUsePlatformScope: true);
+        _producers.Add(options.DestinationOf(identity), identity);
     }
 
     /// <summary>The accepted event or digest, or the reason it is refused and, for the operator, a detail.</summary>

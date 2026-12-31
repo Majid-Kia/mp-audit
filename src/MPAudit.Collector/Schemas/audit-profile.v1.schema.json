@@ -6,7 +6,7 @@
   "type": "object",
   "required": ["schema", "product", "tenancy", "access", "retention", "producers"],
   "additionalProperties": false,
-  "x-planned": ["adoption", "masking", "delivery", "failurePolicy", "integrity", "identityEvents", "targets", "capacity"],
+  "x-planned": ["adoption", "masking", "delivery", "failurePolicy", "targets", "capacity"],
   "properties": {
     "schema": { "const": "mpaudit.profile/v1" },
     "product": {
@@ -117,6 +117,34 @@
       }
     },
     "localRecords": { "$ref": "#/$defs/localRecords", "description": "What every service keeps in its own database. A producer may say otherwise." },
+    "identityEvents": {
+      "type": "object",
+      "description": "The sign-ins and the administration of the identity provider. Without this section they are not in the audit log.",
+      "required": ["adapter", "topics"],
+      "additionalProperties": false,
+      "properties": {
+        "adapter": { "enum": ["keycloak"], "description": "keycloak: the package MPAudit.Identity.Keycloak." },
+        "topics": { "$ref": "#/$defs/names", "description": "Where the identity provider sends its events. Nobody else may write there." },
+        "retentionClass": { "$ref": "#/$defs/name", "description": "One of retention.classes. The default class unless you say otherwise." }
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "x-planned": ["signingKey", "archive", "ledger"],
+      "description": "For MPAudit.Integrity, which seals and verifies the events. The host adds it and gives it the key.",
+      "properties": {
+        "batch": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxEvents": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "The most events in one batch. 10000 unless you say otherwise." },
+            "maxAge": { "$ref": "#/$defs/duration", "description": "How long an event may wait for its batch. PT1M unless you say otherwise." }
+          }
+        },
+        "verifyEvery": { "$ref": "#/$defs/duration", "description": "How often the whole log is verified. P1D unless you say otherwise." }
+      }
+    },
     "producers": {
       "type": "array",
       "description": "The services that send events, and what each may report.",

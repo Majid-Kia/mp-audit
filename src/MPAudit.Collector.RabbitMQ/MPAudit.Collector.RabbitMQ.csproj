@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Lets the collector of MP Audit receive audit events from RabbitMQ.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MPAudit.Collector/MPAudit.Collector.csproj" />
+    <PackageReference Include="WolverineFx.RabbitMQ" />
+  </ItemGroup>
+</Project>

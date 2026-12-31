@@ -5,9 +5,15 @@
   <ItemGroup>
     <EmbeddedResource Include="Migrations/*.sql" LogicalName="%(Filename)%(Extension)" />
     <EmbeddedResource Include="Schemas/*.json" LogicalName="%(Filename)%(Extension)" />
+    <InternalsVisibleTo Include="MPAudit.Integrity" />
+    <InternalsVisibleTo Include="MPAudit.Integrity.Tests" />
     <InternalsVisibleTo Include="MPAudit.Collector.Kafka" />
     <InternalsVisibleTo Include="MPAudit.AspNetCore" />
+    <InternalsVisibleTo Include="MPAudit.Testing" />
+    <InternalsVisibleTo Include="MPAudit.Cli" />
     <InternalsVisibleTo Include="MPAudit.Collector.Tests" />
+    <InternalsVisibleTo Include="MPAudit.Identity.Keycloak.Tests" />
+    <InternalsVisibleTo Include="MPAudit.Collector.RabbitMQ.Tests" />
     <InternalsVisibleTo Include="MPAudit.AspNetCore.Tests" />
   </ItemGroup>
   <ItemGroup>

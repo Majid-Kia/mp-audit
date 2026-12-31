@@ -13,8 +13,12 @@ can be searched.
 | `MPAudit.Publishing` | Each service | The relay: sends the committed records of the service, sends lost ones again, and deletes copies the log has confirmed | First version |
 | `MPAudit.Collector` | One backend of the product | Checks each event, stores it once in the audit database, and notices what is missing | First version |
 | `MPAudit.Collector.Kafka` | The same backend | Lets the collector receive from Kafka | First version |
+| `MPAudit.Collector.RabbitMQ` | The same backend | The same from RabbitMQ | First version |
+| `MPAudit.Identity.Keycloak` | The same backend | Also collects the events of Keycloak: sign-ins, failures, changes by administrators | First version |
+| `MPAudit.Integrity` | The same backend, or one of its own | Seals the events, and finds one that was changed, added or taken away | First version |
 | `MPAudit.AspNetCore` | The same backend | Search, record history and export over REST | First version |
-| `MPAudit.Cli` | The pipeline of the product | The `mpaudit` command: checks the audit profile and writes the settings of each service | First version |
+| `MPAudit.Cli` | The pipeline of the product | The `mpaudit` command: the audit profile, the audit database, legal holds and verification | First version |
+| `MPAudit.Testing` | The tests of each service | Finds a field nobody decided on, a secret in a record, and a record the audit log would refuse | First version |
 
 ## Sending the records of a service
 
@@ -39,6 +43,9 @@ modelBuilder.ApplyMPAuditPublishing();
 The service must use MP Core business audit with `AuditCaptureOptions`. Wolverine's message store must be in the same
 database as the audit table. If a test of the product uses `AuditCoverage`, add
 `policy.NotAudited<AuditSentDigest>()` and `policy.NotAudited<AuditRepeatedRecord>()`.
+
+**`ExecuteUpdate` and `ExecuteDelete` of Entity Framework Core are not recorded.** They pass MP Core's audit. Load the rows and
+save them instead.
 
 **Create the topics in the pipeline of the product, and leave `AutoProvision` off.** With it, neither a service nor the
 backend starts while Kafka is away. Without it they start and work, and the events wait in the database of the service.
@@ -93,6 +100,12 @@ await AuditDatabase.MigrateAsync(adminConnectionString, collectorRole: "shop_aud
     holdRole: "shop_audit_holds", removalRole: "shop_audit_removal");
 ```
 
+Or with the `mpaudit` command, which takes the connection string from the variable `MPAUDIT_DATABASE`:
+
+```bash
+mpaudit db migrate --collector shop_audit_collector --reader shop_audit_reader --holds shop_audit_holds --removal shop_audit_removal
+```
+
 - An event that arrives twice is stored once.
 - A message that fails a check goes to the table `mpaudit.quarantine`, byte for byte and with the reason. Watch the
   metric `mpaudit.collector.messages` with `result=quarantined`.
@@ -101,6 +114,48 @@ await AuditDatabase.MigrateAsync(adminConnectionString, collectorRole: "shop_aud
 - Only the service itself may have the right to write to its topic. The topic is what proves who sent an event.
 - Only this backend may have the right to write to `<product>.audit-receipts.v1`. A service deletes its copies because of
   what it reads there. Each service reads the topic as a consumer group of its own.
+
+### RabbitMQ instead of Kafka
+
+```csharp
+// In the backend with the collector.
+wolverine.ListenToMPAuditOnRabbitMq(audit);
+
+// In each service.
+var destination = AuditContract.EventsDestination("shop", "ordering");
+var receipts = AuditContract.ReceiptsDestination("shop");
+wolverine.PublishMessage<AuditEvent>().ToRabbitQueue(destination).UseDurableOutbox();
+wolverine.PublishMessage<AuditDigest>().ToRabbitQueue(destination).UseDurableOutbox();
+wolverine.ConfigureRabbitMq().BindExchange(receipts, ExchangeType.Fanout).ToQueue(receipts + ".ordering");
+wolverine.ListenToRabbitQueue(receipts + ".ordering");
+```
+
+- Each producer has a durable queue. The receipts go to a fanout exchange, and **each service needs a queue of its own bound
+  to it**. If two services shared one, each would get only a part.
+- The backend may be a producer too. It then sends to an exchange that is bound to its queue, not to the queue itself.
+- Wolverine does not wait for RabbitMQ to confirm a message, so a broker that crashes may lose some. The digests notice it and
+  the service sends them again.
+- Only the service itself may have the right to write to its queue, as with a topic.
+
+### The events of Keycloak
+
+Who signed in, who failed to, and what an administrator changed. Keycloak needs an event listener that writes to Kafka, in the
+format of `identity.user-event.v1` and `identity.admin-event.v1`.
+
+```csharp
+collector.IdentityEvents.Topics.Add("shop.identity.user.v1");
+collector.IdentityEvents.Topics.Add("shop.identity.admin.v1");
+collector.IdentityEvents.RetentionClass = "security";
+collector.IdentityEvents.TenantOfRealm = realm => null; // Only with a realm for each tenant.
+
+wolverine.ListenToMPAuditOnKafka(audit).ListenToKeycloakOnKafka(audit);
+```
+
+- They are found under the producer `identity`, and the category `identity`. Without a tenant for the realm they belong to the
+  platform, and only the `PlatformRoles` see them.
+- The address of the user is not stored: it is personal, and an event cannot be changed later. A keyed hash of it, if Keycloak
+  sends one (`ipAddressHmac`), is stored.
+- Keycloak sends no digests. **An event that gets lost on the way to Kafka is not noticed.**
 
 ## One file for the whole product: the audit profile
 
@@ -143,6 +198,13 @@ legalHold:                    # Optional.
 localRecords:                 # Optional. What each service keeps in its own database.
   keepConfirmed: P30D
   maxBacklogBytes: 5000000000
+identityEvents:               # Optional. The events of Keycloak.
+  adapter: keycloak
+  topics: [shop.identity.user.v1, shop.identity.admin.v1]
+  retentionClass: standard
+integrity:                    # Optional. For MPAudit.Integrity; the host adds it and gives it the key.
+  batch: { maxEvents: 10000, maxAge: PT1M }
+  verifyEvery: P1D
 producers:
   - name: ordering
     entityTypes: [Order, OrderLine]
@@ -190,7 +252,7 @@ services.AddMPCoreAudit<OrderingContext>(AuditList.Declare, capture => settings.
 - The events about legal holds get the class with the longest period.
 - With `removal: on`, the collector also needs `collector.Removal.ConnectionString`.
 - Which fields are audited is not in the file. It is the audit list in the code of each service.
-- `adoption`, `failurePolicy`, `integrity` and other parts of the design that are not built yet are refused, and so is a
+- `adoption`, `failurePolicy`, `masking` and other parts of the design that are not built yet are refused, and so is a
   name that is not known. A file never promises something that does not happen.
 
 ## Noticing what is missing
@@ -243,7 +305,7 @@ What it cannot see:
 - The check starts at the audit table of the service. A record that was changed or deleted there before it was sent is
   not noticed.
 - The collector cannot read the events, so it compares the digests with the list of what it stored
-  (`mpaudit.identities`). An event that somebody removes from `mpaudit.events` alone is not noticed.
+  (`mpaudit.identities`). An event that somebody removes from `mpaudit.events` alone is noticed only when the log is sealed.
 
 ## Searching the log
 
@@ -370,6 +432,67 @@ With an audit profile, `retention.removal: on` does it, and only the connection 
 - Only the user of the removal can remove events, and only through functions of the database that check the period, the record
   and the holds. A backup still has what was removed, so its own retention must fit.
 
+## Sealing the log
+
+Without it, whoever may write to the audit database can change an event, and nobody sees it. With it the change is found.
+
+```csharp
+services.AddMPAuditIntegrity(integrity =>
+{
+    integrity.Product = "shop"; // Or integrity.UseProfile(profile).
+    integrity.ConnectionString = auditDatabaseForSealing;
+    integrity.ReaderConnectionString = auditDatabaseForReading;
+    integrity.Signer = new FileAuditSigner("/run/secrets/audit-signing.pem");
+    integrity.PublicKeys.Add(AuditPublicKey.FromFile("audit-signing.pub")); // Later also the keys of the past.
+});
+```
+
+```bash
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out audit-signing.pem
+openssl pkey -in audit-signing.pem -pubout -out audit-signing.pub
+mpaudit db migrate --sealer shop_audit_sealer   # Starts the sealing, also of the events that are there already.
+mpaudit verify audit-signing.pub                # With MPAUDIT_DATABASE as the user of the search.
+```
+
+**It cannot be switched off again** without looking like a loss, so decide first.
+
+- Every minute the new events are put into batches. The hash of a batch covers its events and the batch before, and a signed
+  checkpoint covers all new batches and the checkpoint before.
+- Once a day the backend verifies the whole log, and `mpaudit verify` does so at any time. It finds an event that was changed,
+  added or deleted, also when only a search column was changed, and a batch, a checkpoint or a record of a removal that is not
+  the one that was signed. It names each. Put an alert on `mpaudit.integrity.problems` and on `mpaudit.integrity.failures`.
+- **Write down the last checkpoint from time to time, outside the audit database.** Each round logs it and `mpaudit verify`
+  prints it. Somebody who deletes the newest checkpoints with everything they cover leaves a log that looks whole, and only
+  `mpaudit verify audit-signing.pub --expect <checkpoint>` finds that.
+- Whoever has both the private key and the right to write to the database can seal something else. Keep them with different
+  people. For a key that stays in a vault or a hardware module, implement `IAuditSigner`.
+- An event is covered from its seal on. Before that only its own hash and the digests cover it.
+- Old events are still removed after their period. The removal waits until a month is sealed, and is sealed itself, so the
+  verification knows that these events may be gone.
+- A verification reads everything, 30,000 events a second on a developer's computer, on one snapshot of the database. For a very
+  large log run it less often (`VerifyInterval`).
+
+## Legal holds from the command line
+
+```bash
+export MPAUDIT_URL=https://shop.example/v1/audit MPAUDIT_TOKEN=...   # The access token of the person.
+mpaudit hold list --review-due
+mpaudit hold request hold.json
+mpaudit hold approve <id> <request>
+```
+
+`mpaudit --help` shows the rest. It uses the same API with the same roles, so whoever asks still cannot approve.
+
+## Testing a service
+
+```csharp
+AuditChecks.EveryFieldHasADecision(context.Model, policy);      // A new column fails the test until somebody decides on it.
+await AuditChecks.NoSecretIsRecordedAsync(context, ["+905551112233"]);
+await AuditChecks.TheAuditLogAcceptsAsync(context, AuditProfile.Load("audit-profile.yaml"), "ordering");
+```
+
+Save something of each kind first, in a test host without `AddMPAuditPublishing`: the last two look at the records that wait.
+
 ## Build and test
 
 MP Core 1.1.0 is not published yet, so the build uses a checkout of MP Core at `../mp/mpcore`. Another place:
@@ -380,7 +503,7 @@ MP Core 1.1.0 is not published yet, so the build uses a checkout of MP Core at `
 ./eng/test.sh
 ```
 
-It needs Docker, for PostgreSQL and Kafka.
+It needs Docker, for PostgreSQL, Kafka and RabbitMQ.
 
 ## Licence
 

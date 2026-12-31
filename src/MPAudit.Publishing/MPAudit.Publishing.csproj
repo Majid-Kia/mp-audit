@@ -4,6 +4,7 @@
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="MPAudit.Publishing.Tests" />
+    <InternalsVisibleTo Include="MPAudit.Testing" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../MPAudit.Contracts/MPAudit.Contracts.csproj" />

@@ -103,6 +103,16 @@ public sealed class AuditProfile
         if (!retention.Classes.ContainsKey(retention.Default)) yield return $"retention.default is '{retention.Default}', which is not one of retention.classes.";
         if (IsZero(profile.HistoryPermission.Timeout)) yield return "historyPermission.timeout leaves no time to answer.";
 
+        if (profile.IdentityEvents is { } identity)
+        {
+            if (identity.RetentionClass is { } identityClass && !retention.Classes.ContainsKey(identityClass)) yield return $"identityEvents.retentionClass is '{identityClass}', which is not one of retention.classes.";
+            if (tenancy.Mode == "multi") yield return "identityEvents belong to no tenant, so nobody could read them: they need tenancy.mode multi-with-platform, or single.";
+            if (profile.Producers.Any(producer => producer.Name == AuditIdentityEventOptions.Producer)) yield return $"producers '{AuditIdentityEventOptions.Producer}': with identityEvents this is the name of the events of the identity provider.";
+        }
+
+        if (profile.Integrity?.Batch?.MaxAge is { } age && IsZero(age)) yield return "integrity.batch.maxAge leaves no time between two batches.";
+        if (profile.Integrity?.VerifyEvery is { } every && IsZero(every)) yield return "integrity.verifyEvery leaves no time between two verifications.";
+
         foreach (var twice in Repeated(profile.Producers.Select(producer => producer.Name))) yield return $"producers names '{twice}' twice.";
         foreach (var producer in profile.Producers)
         {
@@ -144,7 +154,7 @@ public sealed class AuditProfileException : Exception
 }
 
 // The content as the schema describes it. What a file leaves out has its default here.
-internal sealed record ProfileContent(ProfileProduct Product, ProfileTenancy Tenancy, ProfileAccess Access, ProfileRetention Retention, ProfileProducer[] Producers, ProfileLegalHold? LegalHold, ProfileLocalRecords? LocalRecords)
+internal sealed record ProfileContent(ProfileProduct Product, ProfileTenancy Tenancy, ProfileAccess Access, ProfileRetention Retention, ProfileProducer[] Producers, ProfileLegalHold? LegalHold, ProfileLocalRecords? LocalRecords, ProfileIdentityEvents? IdentityEvents, ProfileIntegrity? Integrity)
 {
     public ProfileHistoryPermission HistoryPermission { get; init; } = new();
 }
@@ -184,9 +194,14 @@ internal sealed record ProfileHoldRoles(string Request, string Approve)
     public string[] View { get; init; } = [];
 }
 
+internal sealed record ProfileIdentityEvents(string[] Topics, string? RetentionClass);
 internal sealed record ProfileLocalRecords(string? KeepConfirmed, long? MaxBacklogBytes);
 
 internal sealed record ProfileProducer(string Name, string[] EntityTypes, string? HistoryEndpoint, bool HistoryByRole, ProfileLocalRecords? LocalRecords)
 {
     public string[] Scopes { get; init; } = ["tenant"];
 }
+
+internal sealed record ProfileIntegrity(ProfileBatch? Batch, string? VerifyEvery);
+
+internal sealed record ProfileBatch(int? MaxEvents, string? MaxAge);

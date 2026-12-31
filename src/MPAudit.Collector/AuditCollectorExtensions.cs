@@ -48,10 +48,10 @@ internal sealed class CollectorStartup(AuditCollector collector, AuditStore stor
     public async Task StartedAsync(CancellationToken cancellationToken)
     {
         var listeners = runtime.Options.Transports.AllEndpoints().Where(endpoint => endpoint.IsListener).ToList();
-        foreach (var destination in collector.Options.Producers.Select(collector.Options.DestinationOf))
+        foreach (var destination in collector.Options.Producers.Select(collector.Options.DestinationOf).Concat(collector.Options.IdentityEvents.Topics))
         {
             var listener = listeners.Find(endpoint => endpoint.Uri.AbsolutePath.EndsWith("/" + destination, StringComparison.Ordinal))
-                ?? throw new InvalidOperationException($"The audit collector does not listen to '{destination}', the destination of a registered producer.");
+                ?? throw new InvalidOperationException($"The audit collector does not listen to '{destination}', the destination of a registered producer or a topic of the identity provider.");
             if (listener.Mode != EndpointMode.Inline)
             {
                 throw new InvalidOperationException($"The listener of '{destination}' is {listener.Mode}. It must be Inline: otherwise the broker counts an event as received before it is stored.");

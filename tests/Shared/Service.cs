@@ -97,6 +97,8 @@ public sealed class Service : IAsyncDisposable
     public ILoggerProvider? Logs { get; set; }
     public TimeSpan DigestInterval { get; set; } = TimeSpan.FromMinutes(5);
     public Action<AuditPublishingOptions>? Configure { get; set; }
+    /// <summary>Another broker than Kafka, with its routes.</summary>
+    public Action<WolverineOptions>? Transport { get; set; }
     public string Topic => AuditContract.EventsDestination(Product, Name);
     public string Connection => new NpgsqlConnectionStringBuilder(Postgres) { Database = Name.Replace('-', '_') }.ConnectionString;
 
@@ -118,6 +120,12 @@ public sealed class Service : IAsyncDisposable
                 options =>
                 {
                     options.Durability.Mode = mode;
+                    if (Transport is not null)
+                    {
+                        Transport(options);
+                        return;
+                    }
+
                     options.UseMPCoreKafka(new KafkaTransportOptions { BootstrapServers = kafka ?? Kafka!, AutoProvision = kafka is null });
                     if (route == RouteKind.None) return;
                     var topic = options.PublishMessage<AuditEvent>().ToKafkaTopic(Topic);

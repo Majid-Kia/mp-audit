@@ -41,7 +41,7 @@ internal sealed class AuditProfileReader(JsonElement root)
     {
         if (schema.TryGetProperty("$ref", out var reference)) schema = root.GetProperty("$defs").GetProperty(reference.GetString()!["#/$defs/".Length..]);
         string? type = null, pattern = null;
-        long? minimum = null;
+        long? minimum = null, maximum = null;
         List<string>? choices = null;
         var (least, unique, open) = (0, false, true);
         JsonElement properties = default, names = default, others = default, items = default;
@@ -53,6 +53,7 @@ internal sealed class AuditProfileReader(JsonElement root)
                 case "type": type = keyword.Value.GetString(); break;
                 case "pattern": pattern = keyword.Value.GetString(); break;
                 case "minimum": minimum = keyword.Value.GetInt64(); break;
+                case "maximum": maximum = keyword.Value.GetInt64(); break;
                 case "const": choices = [keyword.Value.ToString().ToLowerInvariant()]; type = keyword.Value.ValueKind == JsonValueKind.True ? "boolean" : "string"; break;
                 case "enum": choices = [.. keyword.Value.EnumerateArray().Select(value => value.GetString()!)]; type = "string"; break;
                 case "properties": properties = keyword.Value; break;
@@ -109,7 +110,7 @@ internal sealed class AuditProfileReader(JsonElement root)
 
         if (choices?.Contains(text) == false) return Refused($"is '{text}'. Allowed: {string.Join(", ", choices)}");
         if (type == "boolean") return text is "true" or "false" ? text == "true" : Refused("must be true or false");
-        if (type == "integer") return long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && !(number < minimum) ? number : Refused($"must be a whole number, {minimum} or more");
+        if (type == "integer") return long.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out var number) && !(number < minimum || number > maximum) ? number : Refused("must be a whole number, " + (maximum is null ? $"{minimum} or more" : $"{minimum} to {maximum}"));
         if (type != "string") throw new NotSupportedException($"The profile schema uses the type '{type}', which this reader does not know.");
         if (!IsText(text) || (pattern is not null && !Regex.IsMatch(text, pattern))) return Refused($"does not have the right form: '{text}'");
         return text;

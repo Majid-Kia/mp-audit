@@ -41,6 +41,9 @@ public sealed class AuditCollectorOptions
     /// <summary>Whether and when old events leave the audit log. Off by default.</summary>
     public AuditRemovalOptions Removal { get; } = new();
 
+    /// <summary>The events of the identity provider. None by default.</summary>
+    public AuditIdentityEventOptions IdentityEvents { get; } = new();
+
     /// <summary>The registered producers.</summary>
     public IReadOnlyCollection<AuditProducer> Producers => _producers.Values;
 
@@ -57,6 +60,12 @@ public sealed class AuditCollectorOptions
         foreach (var (name, period) in retention.Classes) Removal.Periods[name] = period;
         (Removal.Enabled, Removal.HoldRule) = (retention.Removal == "on", retention.HoldRule == "partition" ? AuditHoldRule.Partition : AuditHoldRule.CopyWithProof);
         if (profile.Content.LegalHold is { } holds) Removal.ReleaseGrace = XmlConvert.ToTimeSpan(holds.ReleaseGrace);
+        if (profile.Content.IdentityEvents is { } identity)
+        {
+            foreach (var topic in identity.Topics) IdentityEvents.Topics.Add(topic);
+            IdentityEvents.RetentionClass = identity.RetentionClass ?? retention.Default;
+        }
+
         foreach (var producer in profile.Content.Producers) AddProducer(producer.Name, producer.EntityTypes, producer.Scopes.Contains("platform"));
         return this;
     }
@@ -101,6 +110,7 @@ public sealed class AuditCollectorOptions
         }
 
         Removal.Validate(RetentionClasses);
+        IdentityEvents.Validate(this);
     }
 }
 

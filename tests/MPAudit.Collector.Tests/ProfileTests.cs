@@ -48,6 +48,31 @@ public sealed class ProfileTests
     }
 
     [Fact]
+    public void The_file_names_the_topics_of_the_identity_provider()
+    {
+        var single = Changed("mode: multi, tenantClaim: tenant_id", "mode: single, defaultTenant: only");
+        var options = new AuditCollectorOptions { ConnectionString = "Host=x" }.UseProfile(AuditProfile.Parse(single + "\nidentityEvents: { adapter: keycloak, topics: [users.v1, admins.v1] }"));
+        options.Validate();
+        Assert.Equal(("users.v1,admins.v1", "standard"), (string.Join(",", options.IdentityEvents.Topics), options.IdentityEvents.RetentionClass));
+
+        Assert.Equal([
+            "identityEvents.retentionClass is 'long', which is not one of retention.classes.",
+            "identityEvents belong to no tenant, so nobody could read them: they need tenancy.mode multi-with-platform, or single.",
+            "producers 'identity': with identityEvents this is the name of the events of the identity provider.",
+        ], Problems(Changed("name: ordering", "name: identity") + "\nidentityEvents: { adapter: keycloak, topics: [users.v1], retentionClass: long }"));
+        Assert.Contains("identityEvents.adapter", Assert.Single(Problems(single + "\nidentityEvents: { adapter: okta, topics: [users.v1] }")));
+    }
+
+    [Fact]
+    public void The_file_says_how_often_the_log_is_sealed_and_verified()
+    {
+        Assert.Equal(["integrity.batch.maxAge leaves no time between two batches.", "integrity.verifyEvery leaves no time between two verifications."],
+            Problems(Small + "\nintegrity: { batch: { maxAge: PT0S }, verifyEvery: P0D }"));
+        Assert.EndsWith("must be a whole number, 1 to 100000.", Assert.Single(Problems(Small + "\nintegrity: { batch: { maxEvents: 100001 } }")));
+        Assert.Contains("integrity.signingKey is part of the design", Assert.Single(Problems(Small + "\nintegrity: { signingKey: x }")));
+    }
+
+    [Fact]
     public void A_single_tenant_product_needs_no_claim()
     {
         var profile = AuditProfile.Parse(Changed("mode: multi, tenantClaim: tenant_id", "mode: single, defaultTenant: only"));
@@ -127,8 +152,8 @@ public sealed class ProfileTests
     [InlineData("[Order]", "[Order]\n    historyByRole: false\nhistoryPermission: { mode: owner-callback }", "line 13: producers[1].historyByRole is 'false'. Allowed: true.")]
     [InlineData("[Order]", "[Order]\n    historyByRole: true\nhistoryPermission: { mode: owner-callback, timeout: PT0S }", "historyPermission.timeout leaves no time to answer.")]
     [InlineData("[Order]", "[Order]\nlegalHold: { roles: { request: a, approve: b }, maxEntityIds: 0, requireReviewDate: yes }", "line 13: legalHold.maxEntityIds must be a whole number, 1 or more.|line 13: legalHold.requireReviewDate must be true or false.")]
-    [InlineData("[Order]", "[Order]\nintegrity: { level: 3 }", "line 13: integrity is part of the design and not built yet. Leave it out: it would do nothing.")]
-    [InlineData("[Order]", "[Order]\npassword: x", "line 13: password is not known. Known here: schema, product, tenancy, access, historyPermission, retention, legalHold, localRecords, producers.")]
+    [InlineData("[Order]", "[Order]\nadoption: { level: 3 }", "line 13: adoption is part of the design and not built yet. Leave it out: it would do nothing.")]
+    [InlineData("[Order]", "[Order]\npassword: x", "line 13: password is not known. Known here: schema, product, tenancy, access, historyPermission, retention, legalHold, localRecords, identityEvents, integrity, producers.")]
     [InlineData("[Order]", "[Order]\n---\nschema: x", "The file holds more than one document.")]
     public void What_cannot_be_meant_is_refused_with_its_place(string old, string by, string expected)
     {

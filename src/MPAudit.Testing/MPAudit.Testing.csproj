@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Checks for the tests of a service that uses MP Audit: every stored field has a decision, no secret is recorded, and the audit log accepts what the service records. For any test framework.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MPAudit.Collector/MPAudit.Collector.csproj" />
+    <ProjectReference Include="../MPAudit.Publishing/MPAudit.Publishing.csproj" />
+    <MPCoreReference Include="MPCore.Audit.Abstractions" />
+    <MPCoreReference Include="MPCore.Audit.EntityFrameworkCore.PostgreSql" />
+  </ItemGroup>
+</Project>

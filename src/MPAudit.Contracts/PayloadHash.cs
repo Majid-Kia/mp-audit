@@ -38,8 +38,16 @@ public static class PayloadHash
     public static string Canonical(AuditEvent auditEvent)
     {
         ArgumentNullException.ThrowIfNull(auditEvent);
+        return Canonical(JsonSerializer.SerializeToElement(auditEvent with { Hash = null }, JsonSerializerOptions.Default));
+    }
+
+    /// <summary>The same for what is sealed: batches and checkpoints.</summary>
+    internal static string ComputeOf(JsonElement value) => Prefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Canonical(value))));
+
+    private static string Canonical(JsonElement value)
+    {
         var text = new StringBuilder();
-        Write(JsonSerializer.SerializeToElement(auditEvent with { Hash = null }, JsonSerializerOptions.Default), text);
+        Write(value, text);
         return text.ToString();
     }
 

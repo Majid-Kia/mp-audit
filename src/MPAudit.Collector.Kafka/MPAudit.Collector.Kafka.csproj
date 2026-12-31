@@ -3,6 +3,9 @@
     <Description>Lets the collector of MP Audit receive audit events from Kafka.</Description>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="MPAudit.Identity.Keycloak" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../MPAudit.Collector/MPAudit.Collector.csproj" />
     <PackageReference Include="WolverineFx.Kafka" />
   </ItemGroup>

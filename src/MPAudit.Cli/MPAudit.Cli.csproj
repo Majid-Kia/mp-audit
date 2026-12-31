@@ -1,11 +1,15 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <Description>The mpaudit command: checks the audit profile of a product, and writes the settings of each of its services.</Description>
+    <Description>The mpaudit command: checks the audit profile of a product, writes the settings of its services, prepares and verifies the audit database, and handles legal holds.</Description>
     <OutputType>Exe</OutputType>
     <PackAsTool>true</PackAsTool>
     <ToolCommandName>mpaudit</ToolCommandName>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="MPAudit.AspNetCore.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../MPAudit.Collector/MPAudit.Collector.csproj" />
+    <ProjectReference Include="../MPAudit.Integrity/MPAudit.Integrity.csproj" />
   </ItemGroup>
 </Project>

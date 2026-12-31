@@ -41,12 +41,15 @@ public sealed class AuditHost : IAsyncDisposable
     public string Topic => AuditContract.EventsDestination(Product, Producer);
     /// <summary>Whether the host creates missing topics itself. In production an operator often does it.</summary>
     public bool CreatesTopics { get; set; } = true;
+    /// <summary>Another broker than Kafka, with its routes.</summary>
+    public Action<WolverineOptions>? Transport { get; set; }
     /// <summary>Kafka settings the host makes for all its consumers, as it would make its credentials.</summary>
     public Action<ConsumerConfig>? ConfigureConsumers { get; set; }
     public string Role => "collector_" + _suffix;
     public string ReaderRole => "reader_" + _suffix;
     public string HoldRole => "holds_" + _suffix;
     public string RemovalRole => "removal_" + _suffix;
+    public string SealerRole => "sealer_" + _suffix;
     public ConcurrentBag<(LogLevel Level, string Text)> Log { get; } = [];
     public string AuditDatabaseName => "audit_" + _suffix;
     public string Admin => Database(AuditDatabaseName);
@@ -54,6 +57,7 @@ public sealed class AuditHost : IAsyncDisposable
     public string ReaderConnection => new NpgsqlConnectionStringBuilder(CollectorConnection) { Username = ReaderRole }.ConnectionString;
     public string HoldConnection => new NpgsqlConnectionStringBuilder(CollectorConnection) { Username = HoldRole }.ConnectionString;
     public string RemovalConnection => new NpgsqlConnectionStringBuilder(CollectorConnection) { Username = RemovalRole }.ConnectionString;
+    public string SealerConnection => new NpgsqlConnectionStringBuilder(CollectorConnection) { Username = SealerRole }.ConnectionString;
     public string Business => Database("host_" + _suffix);
 
     // Not pooled: a test cuts every connection to a database, and must not find a dead one of its own afterwards.
@@ -73,6 +77,12 @@ public sealed class AuditHost : IAsyncDisposable
         return host;
     }
 
+    public async Task StartSealingAsync()
+    {
+        await RunAsync(Service.Postgres!, $"CREATE ROLE {SealerRole} LOGIN PASSWORD '{Password}'");
+        await AuditDatabase.MigrateAsync(Admin, sealerRole: SealerRole);
+    }
+
     /// <summary>Creates the topic, so that a test may send before a host listens.</summary>
     public async Task CreateTopicAsync(int partitions = 1)
     {
@@ -88,7 +98,8 @@ public sealed class AuditHost : IAsyncDisposable
                 new WolverineFoundationOptions { ServiceName = "audit-host", PersistenceConnectionString = Business, PersistenceSchemaName = "wolverine", ApplicationAssembly = typeof(AuditHost).Assembly },
                 options =>
                 {
-                    options.UseMPCoreKafka(new KafkaTransportOptions { BootstrapServers = Service.Kafka!, AutoProvision = CreatesTopics });
+                    if (Transport is not null) Transport(options);
+                    else options.UseMPCoreKafka(new KafkaTransportOptions { BootstrapServers = Service.Kafka!, AutoProvision = CreatesTopics });
                     if (ConfigureConsumers is not null) options.UseKafka(Service.Kafka!).ConfigureConsumers(ConfigureConsumers);
                     var audit = options.AddMPAuditCollector(collector =>
                     {
@@ -208,6 +219,7 @@ public sealed class AuditHost : IAsyncDisposable
         await RunAsync(Service.Postgres!, $"DROP DATABASE {AuditDatabaseName} WITH (FORCE)");
         await RunAsync(Service.Postgres!, $"DROP DATABASE host_{_suffix} WITH (FORCE)");
         await RunAsync(Service.Postgres!, $"DROP ROLE {Role}, {ReaderRole}, {HoldRole}, {RemovalRole}");
+        await RunAsync(Service.Postgres!, $"DROP ROLE IF EXISTS {SealerRole}");
     }
 
     public static async Task RunAsync(string connectionString, string sql)

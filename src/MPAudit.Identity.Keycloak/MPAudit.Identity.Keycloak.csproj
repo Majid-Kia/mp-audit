@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Puts the sign-ins and the administration of Keycloak into the audit log of MP Audit. Reads the events that an outbox in Keycloak sends to Kafka.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="MPAudit.Identity.Keycloak.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../MPAudit.Collector.Kafka/MPAudit.Collector.Kafka.csproj" />
+  </ItemGroup>
+</Project>

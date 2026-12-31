@@ -22,7 +22,7 @@ internal sealed class AuditRemoval(AuditCollectorOptions options, ILogger<AuditR
     /// <summary>A selector with a field this version does not know may cover more than it seems to.</summary>
     private static readonly JsonSerializerOptions Strict = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
     private readonly AuditRemovalOptions _removal = options.Removal;
-    private readonly NpgsqlDataSource _source = NpgsqlDataSource.Create(options.Removal.ConnectionString);
+    private readonly NpgsqlDataSource _source = NpgsqlDataSource.Create(new NpgsqlConnectionStringBuilder(options.Removal.ConnectionString) { Pooling = false });
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -53,7 +53,7 @@ internal sealed class AuditRemoval(AuditCollectorOptions options, ILogger<AuditR
     internal async Task<bool> RunAsync(CancellationToken cancellationToken)
     {
         await using var connection = await _source.OpenConnectionAsync(cancellationToken).ConfigureAwait(false);
-        // Held until the connection goes back to the pool, or breaks. Every step runs on it, so no step outlives it.
+        // Held until the connection closes or breaks. In a pool it would stay open, and the lock with it. Every step runs on it, so no step outlives it.
         if (!await ScalarAsync<bool>(connection, null, "SELECT pg_try_advisory_lock(hashtextextended('mpaudit.removal', 0))", cancellationToken).ConfigureAwait(false)) return true;
 
         string[] classes = [.. _removal.Periods.Keys], periods = [.. _removal.Periods.Values];
@@ -76,6 +76,12 @@ internal sealed class AuditRemoval(AuditCollectorOptions options, ILogger<AuditR
 
     private async Task<bool> RemoveAsync(NpgsqlConnection connection, string name, DateOnly month, CancellationToken cancellationToken)
     {
+        if (await ScalarAsync<bool>(connection, null, "SELECT EXISTS (SELECT FROM mpaudit.unsealed WHERE retention_class = $1 AND month = $2)", cancellationToken, name, month).ConfigureAwait(false))
+        {
+            logger.LogInformation("Some events of {Class} in {Month:yyyy-MM} are not sealed yet, so the month is removed later.", name, month);
+            return false;
+        }
+
         if (!await CheckHoldsAsync(connection, name, month, cancellationToken).ConfigureAwait(false)) return true;
         await RunAsync(connection, null, "SELECT mpaudit.authorize_removal($1, $2)", cancellationToken, name, month).ConfigureAwait(false);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);

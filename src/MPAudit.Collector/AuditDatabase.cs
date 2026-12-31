@@ -36,9 +36,14 @@ public static class AuditDatabase
     /// The existing database user that removes events whose period has passed. It can do so only through functions, which
     /// ask the period, the record of the removal and the legal holds. Null when nothing is to be removed.
     /// </param>
+    /// <param name="sealerRole">
+    /// The existing database user that seals the events, for <c>MPAudit.Integrity</c>. Naming it starts the sealing, also of
+    /// the events that are stored already: collectors wait while they are counted in. It cannot be stopped again without
+    /// looking like a loss. Null leaves things as they are.
+    /// </param>
     /// <param name="cancellationToken">Cancels the migration; nothing is then changed.</param>
     /// <returns>How many migrations were applied.</returns>
-    public static async Task<int> MigrateAsync(string connectionString, string? collectorRole = null, string? readerRole = null, string? holdRole = null, string? removalRole = null, CancellationToken cancellationToken = default)
+    public static async Task<int> MigrateAsync(string connectionString, string? collectorRole = null, string? readerRole = null, string? holdRole = null, string? removalRole = null, string? sealerRole = null, CancellationToken cancellationToken = default)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken).ConfigureAwait(false);
@@ -76,7 +81,8 @@ public static class AuditDatabase
             var role = new NpgsqlCommandBuilder().QuoteIdentifier(readerRole);
             await RunAsync($"""
                 GRANT USAGE ON SCHEMA mpaudit TO {role};
-                GRANT SELECT ON mpaudit.schema_versions, mpaudit.events, mpaudit.quarantine, mpaudit.producers, mpaudit.digests, mpaudit.missing_digests TO {role};
+                GRANT SELECT ON mpaudit.schema_versions, mpaudit.events, mpaudit.quarantine, mpaudit.producers, mpaudit.digests, mpaudit.missing_digests,
+                    mpaudit.unsealed, mpaudit.batches, mpaudit.checkpoints, mpaudit.removals, mpaudit.months TO {role};
                 """).ConfigureAwait(false);
         }
 
@@ -102,7 +108,7 @@ public static class AuditDatabase
             // events only to say what the holds keep.
             await RunAsync($"""
                 GRANT USAGE ON SCHEMA mpaudit TO {role};
-                GRANT SELECT ON mpaudit.schema_versions, mpaudit.removals TO {role};
+                GRANT SELECT ON mpaudit.schema_versions, mpaudit.removals, mpaudit.unsealed TO {role};
                 GRANT SELECT, INSERT ON mpaudit.events, mpaudit.identities TO {role};
                 GRANT SELECT, INSERT, DELETE ON mpaudit.held_events TO {role};
                 GRANT EXECUTE ON FUNCTION mpaudit.ensure_partition(text, timestamptz), mpaudit.close_months(text[], text[]), mpaudit.keeping_holds(interval),
@@ -111,12 +117,27 @@ public static class AuditDatabase
                 """).ConfigureAwait(false);
         }
 
+        if (sealerRole is not null)
+        {
+            var role = new NpgsqlCommandBuilder().QuoteIdentifier(sealerRole);
+            // It never reads an event, and cannot change a batch or a checkpoint once it is written.
+            await RunAsync($"""
+                GRANT USAGE ON SCHEMA mpaudit TO {role};
+                GRANT SELECT ON mpaudit.schema_versions, mpaudit.removals TO {role};
+                GRANT SELECT, DELETE ON mpaudit.unsealed TO {role};
+                GRANT SELECT, INSERT ON mpaudit.batches, mpaudit.checkpoints, mpaudit.verifications TO {role};
+                GRANT UPDATE (checkpoint) ON mpaudit.removals TO {role};
+                SELECT mpaudit.start_sealing();
+                """).ConfigureAwait(false);
+        }
+
         await transaction.CommitAsync(cancellationToken).ConfigureAwait(false);
         return missing.Count;
 
         async Task RunAsync(string sql)
         {
-            await using var command = new NpgsqlCommand(sql, connection, transaction);
+            // Not limited: starting to seal reads the whole log.
+            await using var command = new NpgsqlCommand(sql, connection, transaction) { CommandTimeout = 0 };
             await command.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
     }
